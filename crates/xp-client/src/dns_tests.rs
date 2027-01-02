@@ -2,6 +2,24 @@
 
 use super::*;
 
+impl Resolver {
+    pub(crate) fn seed_test_record(&self, name: &str, ip: IpAddr) {
+        let folded = name.trim_end_matches('.').to_ascii_lowercase();
+        let qtype = if ip.is_ipv6() { TYPE_AAAA } else { TYPE_A };
+        self.cache.lock().expect("cache").put(
+            (folded, qtype),
+            CacheEntry {
+                addresses: vec![ip],
+                expires: Instant::now() + Duration::from_secs(60),
+            },
+        );
+    }
+
+    pub(crate) fn seed_test_mapping(&self, name: &str, ip: IpAddr) {
+        self.domains.record(name, &[ip]);
+    }
+}
+
 /// Adds the OPT pseudo-record an EDNS0 resolver puts in its query.
 fn edns_query(name: &str, qtype: u16, payload: u16) -> Vec<u8> {
     let mut message = query(name, qtype);
@@ -50,7 +68,7 @@ fn ttl_zero_answer_records_domain_association_without_caching() {
 }
 
 #[test]
-fn clear_cache_preserves_domain_association_until_ttl() {
+fn clear_cache_preserves_domain_mapping() {
     let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 77));
     resolver.store("cn.example", TYPE_A, vec![ip], 120);
@@ -60,6 +78,60 @@ fn clear_cache_preserves_domain_association_until_ttl() {
     assert_eq!(resolver.domain_for(ip).as_deref(), Some("cn.example"));
     resolver.clear();
     assert!(resolver.domain_for(ip).is_none());
+}
+
+#[test]
+fn parse_answers_ignores_non_noerror_responses() {
+    let message = query("example.com", TYPE_A);
+    let parsed = parse_query(&message).expect("query");
+    let mut response = build_response(
+        &message,
+        &parsed,
+        &[IpAddr::V4(Ipv4Addr::new(198, 51, 100, 8))],
+        60,
+        UDP_LIMIT,
+    );
+    response[3] = (response[3] & 0xf0) | 3;
+    assert!(parse_answers(&response, TYPE_A).is_none());
+}
+
+#[test]
+fn mapping_ignores_non_global_unicast_answers() {
+    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    resolver.store(
+        "private.example",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        60,
+    );
+    assert!(
+        resolver
+            .domain_for(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
+            .is_none()
+    );
+    resolver.store(
+        "public.example",
+        TYPE_A,
+        vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9))],
+        60,
+    );
+    assert_eq!(
+        resolver
+            .domain_for(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)))
+            .as_deref(),
+        Some("public.example")
+    );
+}
+
+#[test]
+fn cached_ttl_never_rounds_down_to_zero() {
+    let now = Instant::now();
+    assert_eq!(
+        cached_ttl(now + Duration::from_millis(900), now),
+        Some(MIN_TTL)
+    );
+    assert_eq!(cached_ttl(now + Duration::from_secs(30), now), Some(30));
+    assert_eq!(cached_ttl(now, now), None);
 }
 
 #[test]
@@ -343,7 +415,16 @@ fn expired_answers_do_not_evict_live_entries() {
 
 #[test]
 fn svcb_and_https_queries_return_instant_empty_noerror() {
-    let resolver = Resolver::new("1.1.1.1:53".parse().expect("upstream"), 16);
+    let resolver = Resolver::with_config(
+        &DnsConfig {
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            ..DnsConfig::default()
+        },
+        &BTreeMap::new(),
+        &SnifferConfig::default(),
+        &DiagnosticsConfig::default(),
+        ResourceProfile::Soft,
+    );
     for qtype in [TYPE_SVCB, TYPE_HTTPS] {
         let q = query("example.com", qtype);
         let resp = resolver
@@ -442,6 +523,66 @@ async fn resolve_host_protected_returns_promptly_on_aaaa_nodata() {
         started.elapsed()
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
+    use crate::config::{DnsConfig, DnsEnhancedMode};
+    use std::collections::BTreeMap;
+
+    let dns = DnsConfig {
+        enhanced_mode: DnsEnhancedMode::FakeIp,
+        nameserver: vec!["198.51.100.53:53".into()],
+        direct_nameserver: vec!["198.51.100.53:53".into()],
+        ..DnsConfig::default()
+    };
+    let resolver = Resolver::with_config(
+        &dns,
+        &BTreeMap::new(),
+        &Default::default(),
+        &Default::default(),
+        ResourceProfile::Soft,
+    );
+    let config =
+        crate::test_support::config_with(DnsConfig::default(), Default::default(), Vec::new());
+    let snapshot = crate::config::build_routing_snapshot(&config, ResourceProfile::Soft)
+        .await
+        .expect("snapshot");
+    let dispatcher = Arc::new(Dispatcher::new(snapshot));
+
+    let answer = resolver
+        .answer(&query("fake.example", TYPE_A), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("answer");
+    let (addresses, ttl) = parse_answers(&answer, TYPE_A).expect("A answer");
+    assert_eq!(addresses.len(), 1);
+    let IpAddr::V4(fake) = addresses[0] else {
+        panic!("expected IPv4 fake address");
+    };
+    assert_eq!(fake.octets()[..2], [198, 18]);
+    assert_eq!(ttl, 1);
+    assert_eq!(
+        resolver.fake_domain(addresses[0]).as_deref(),
+        Some("fake.example")
+    );
+    assert!(resolver.is_fake_ip(addresses[0]));
+
+    let aaaa = resolver
+        .answer(&query("fake.example", TYPE_AAAA), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("aaaa answer");
+    assert!(parse_answers(&aaaa, TYPE_AAAA).is_none_or(|(addrs, _)| addrs.is_empty()));
+    resolver.seed_test_record("cached.example", "2001:db8::1".parse().unwrap());
+    let cached_aaaa = resolver
+        .cached(&query("cached.example", TYPE_AAAA), UDP_LIMIT)
+        .expect("cached aaaa nodata");
+    assert!(parse_answers(&cached_aaaa, TYPE_AAAA).is_none_or(|(addrs, _)| addrs.is_empty()));
+    let https = resolver
+        .answer(&query("fake.example", TYPE_HTTPS), &dispatcher, UDP_LIMIT)
+        .await
+        .expect("https answer");
+    assert_eq!(https[3] & 0x0f, 0);
+    assert!(parse_answers(&https, TYPE_HTTPS).is_none());
 }
 
 #[tokio::test]

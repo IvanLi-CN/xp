@@ -316,12 +316,8 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
         close_to_tray: ingress.close_to_tray,
         hide_dock_icon: ingress.hide_dock_icon,
         low_memory_hard: ingress.low_memory_hard,
-        bootstrap_dns: config
-            .dns
-            .bootstrap_upstream
-            .clone()
-            .unwrap_or_else(|| config.dns.upstream.clone()),
-        tunnel_dns: config.dns.upstream.clone(),
+        bootstrap_dns: config.dns.bootstrap_display(),
+        tunnel_dns: config.dns.primary_upstream_display(),
         has_endpoints: !config.endpoints.is_empty() || config.server.is_some(),
         is_mihomo_feed,
         endpoint_count: config.endpoints.len(),

@@ -171,10 +171,11 @@ mod tests {
                 tcp_buffer_kib: 8,
             },
             dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                bootstrap_upstream: None,
-                cache_entries: 512,
+                cache_max_size: 512,
+                ..DnsConfig::default()
             },
+            sniffer: Default::default(),
+            diagnostics: Default::default(),
             server: None,
             endpoints: Vec::new(),
             selected: String::new(),

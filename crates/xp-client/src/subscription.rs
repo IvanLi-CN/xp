@@ -5,7 +5,8 @@
 //! `hysteria2://` share links. Unsupported entries are reported, never silently dropped.
 
 use crate::config::{
-    Endpoint, ProjectedVirtualLan, ProjectionQuota, ServerConfig, TransportConfig,
+    DnsConfig, Endpoint, ProjectedVirtualLan, ProjectionQuota, ServerConfig, SnifferConfig,
+    TransportConfig,
 };
 use crate::policy_groups::{ProxyGroup, is_reserved_target_name};
 use crate::routing::{RoutingMode, RuleProvider};
@@ -28,6 +29,9 @@ use subscription_providers::{
 
 #[path = "subscription_groups.rs"]
 mod subscription_groups;
+
+#[path = "subscription_network.rs"]
+mod subscription_network;
 
 use subscription_groups::profile_groups;
 pub(crate) use subscription_groups::prune_config_dangling_dialer_endpoints;
@@ -56,6 +60,10 @@ pub struct ImportReport {
     pub geoip: Option<BTreeMap<String, Vec<String>>>,
     /// Present when the body was a Mihomo profile with `sub-rules:`.
     pub sub_rules: Option<BTreeMap<String, Vec<String>>>,
+    /// Present when the body was a Mihomo profile with a `dns:` block.
+    pub dns: Option<DnsConfig>,
+    /// Present when the body was a Mihomo profile with a `sniffer:` block.
+    pub sniffer: Option<SnifferConfig>,
 }
 
 /// Parses a Mihomo profile. `client_key` fills the REALITY client private key.
@@ -83,6 +91,7 @@ pub async fn import_mihomo_resolved(
         client_key,
         headers,
         &crate::fetch::FetchOptions::default(),
+        true,
     )
     .await
 }
@@ -93,10 +102,18 @@ pub async fn import_mihomo_resolved_with_options(
     client_key: &str,
     headers: &[(String, String)],
     fetch_options: &crate::fetch::FetchOptions,
+    import_profile_network: bool,
 ) -> Result<ImportReport> {
     reject_yaml_aliases(text)?;
     let document: Value = serde_yaml_ng::from_str(text).context("parse mihomo profile")?;
-    resolve_mihomo_document(&document, client_key, headers, fetch_options).await
+    resolve_mihomo_document(
+        &document,
+        client_key,
+        headers,
+        fetch_options,
+        import_profile_network,
+    )
+    .await
 }
 
 async fn resolve_mihomo_document(
@@ -104,12 +121,20 @@ async fn resolve_mihomo_document(
     client_key: &str,
     headers: &[(String, String)],
     fetch_options: &crate::fetch::FetchOptions,
+    import_profile_network: bool,
 ) -> Result<ImportReport> {
     let resolved = tokio::time::timeout(RESOLVE_TIMEOUT, async {
         let providers = fetch_proxy_providers(document, headers, fetch_options).await?;
         ensure_proxy_entries(document, &providers)?;
         let rule_providers = fetch_rule_providers(document, headers, fetch_options).await?;
-        let geoip = fetch_geoip_tables(document, &rule_providers, headers, fetch_options).await?;
+        let geoip = fetch_geoip_tables(
+            document,
+            &rule_providers,
+            headers,
+            fetch_options,
+            import_profile_network,
+        )
+        .await?;
         Ok::<ImportReport, anyhow::Error>(import_mihomo_document(
             document,
             client_key,
@@ -210,7 +235,9 @@ fn import_mihomo_document(
         );
     }
     let sub_rules = profile_sub_rules(document, &mut skipped);
-    let mode = profile_mode(document, &mut skipped);
+    let mode = subscription_network::profile_mode(document, &mut skipped);
+    let dns = subscription_network::profile_dns(document, &mut skipped);
+    let sniffer = subscription_network::profile_sniffer(document, &mut skipped);
     ImportReport {
         endpoints,
         skipped,
@@ -221,6 +248,8 @@ fn import_mihomo_document(
         rule_providers: Some(rule_providers.clone()),
         geoip: Some(geoip.clone()),
         sub_rules,
+        dns,
+        sniffer,
     }
 }
 
@@ -288,7 +317,7 @@ pub fn import_text(text: &str, client_key: &str) -> Result<ImportReport> {
     }
     reject_yaml_aliases(text)?;
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
-        && is_mihomo_document(&document)
+        && subscription_network::is_mihomo_document(&document)
     {
         return import_mihomo(text, client_key);
     }
@@ -306,6 +335,7 @@ pub async fn import_text_resolved(
         client_key,
         headers,
         &crate::fetch::FetchOptions::default(),
+        true,
     )
     .await
 }
@@ -316,6 +346,7 @@ pub async fn import_text_resolved_with_options(
     client_key: &str,
     headers: &[(String, String)],
     fetch_options: &crate::fetch::FetchOptions,
+    import_profile_network: bool,
 ) -> Result<ImportReport> {
     let text = text.trim_start_matches('\u{feff}').trim();
     anyhow::ensure!(!text.is_empty(), "subscription body is empty");
@@ -341,34 +372,18 @@ pub async fn import_text_resolved_with_options(
     }
     reject_yaml_aliases(text)?;
     if let Ok(document) = serde_yaml_ng::from_str::<Value>(text)
-        && is_mihomo_document(&document)
+        && subscription_network::is_mihomo_document(&document)
     {
-        return resolve_mihomo_document(&document, client_key, headers, fetch_options).await;
+        return resolve_mihomo_document(
+            &document,
+            client_key,
+            headers,
+            fetch_options,
+            import_profile_network,
+        )
+        .await;
     }
     import_share_links(text, client_key)
-}
-
-fn is_mihomo_document(document: &Value) -> bool {
-    document.get("proxies").is_some()
-        || document.get("proxy-providers").is_some()
-        || document.get("proxy-groups").is_some()
-}
-
-fn profile_mode(document: &Value, skipped: &mut Vec<String>) -> Option<RoutingMode> {
-    let value = document.get("mode")?;
-    let Some(mode) = value.as_str() else {
-        skipped.push("mode: not a string".into());
-        return None;
-    };
-    match mode.to_ascii_lowercase().as_str() {
-        "rule" => Some(RoutingMode::Rule),
-        "global" => Some(RoutingMode::Global),
-        "direct" => Some(RoutingMode::Direct),
-        other => {
-            skipped.push(format!("mode: unsupported mode '{other}'"));
-            None
-        }
-    }
 }
 
 fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
@@ -396,6 +411,8 @@ fn import_share_links(text: &str, client_key: &str) -> Result<ImportReport> {
         rule_providers: None,
         geoip: None,
         sub_rules: None,
+        dns: None,
+        sniffer: None,
     })
 }
 
@@ -577,6 +594,8 @@ pub fn import_projection(text: &str, client_key: &str) -> Result<ImportReport> {
         rule_providers,
         geoip,
         sub_rules,
+        dns: None,
+        sniffer: None,
     })
 }
 

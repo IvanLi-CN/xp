@@ -7,6 +7,11 @@
 
 - 2026-12-26：新增主题 `desktop-mobile-client`（`active`、`not started`），在既有
   `openwrt-client` 与 `managed-client` 合同之上扩展 macOS 与 Android 终端客户端边界。
+- 2027-01-01：合同更新，新增 [ADR 0062](../../adr/0062-client-mihomo-dns-and-sniffing.md) 并同步 `REQ-DMC-DNS`/
+  `VER-DMC-DNS`；`dns` 字段改为 Mihomo 语义（旧 `upstream`/`bootstrap_upstream`/`cache_entries` 仅迁移读取），
+  `sniffer`、`diagnostics.flow_decisions` 与 `subscription.import_profile_network` 为新合同。实现已交付并通过客户端测试；
+  降级到旧版客户端前需恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 字段，
+  旧二进制同时要求 `dns.upstream` 与 `dns.cache_entries`；旧 core 忽略新增字段，无需删除它们。
 - 保持 OpenWrt `--role daemon|core` 双进程、控制协议与自升级模型不变，不破坏既有路由器交付。
 - 保持 `GET /api/sub/{subscription_token}/xp-client` 投影契约不变，终端客户端直接作为既有
   `Managed Client` 消费者接入。
@@ -21,11 +26,18 @@
     `aws_lc_rs` 服务端 feature 隔离与 Royalty-free v2.0 许可义务。
   - [ADR 0057](../../adr/0057-client-ingress-modes-and-socket-protection.md)：本地混合代理与
     `TUN Mode` 分层入口、跨平台 `SocketProtector` 与 macOS 可选 `Privileged TUN Helper`。
+  - [ADR 0062](../../adr/0062-client-mihomo-dns-and-sniffing.md)：rule 模式 DNS 上游默认直连与分流解析、
+    `enhanced-mode`（`fake-ip`/`redir-host`/`normal`）、映射与 TTL 解耦、规则匹配前 TCP 嗅探、解析器三角色、Mihomo profile
+    `dns`/`sniffer` 显式导入与流级诊断；取代 ADR 0049 第 3/4 条、第 6 条引导路径、第 7 条与 ADR 0054 第 6 条及第 2 条
+    中的 `Reject` 时序约束。
 - 同步在 `GLOSSARY.md` 新增 `Client Ingress Mode`、`Socket Protection` 与
-  `Privileged TUN Helper` 术语定义。
+  `Privileged TUN Helper` 术语定义；ADR 0062 同步新增 `DNS Enhanced Mode`、`Redir-Host Mapping`、`Fake-IP`、
+  `Sniffer`、`Rule Host` 与三种解析器角色术语。
 
 ## Related Changes
 
+- 合同更新（2027-01-01）：新增 ADR 0062，同步 `desktop-mobile-client` 与 `openwrt-client` 的
+  SPEC/IMPLEMENTATION/HISTORY 及 `GLOSSARY.md`；实现已交付。
 - Commit `04642117`：提交 ADR `0056`/`0057`、`GLOSSARY.md` 术语及本主题初始规范。
 - 交互设计稿迭代至方向 A「静谧青岚」v5 并获批准：去除「保护 / 安全 / 智能」等包装词，补齐
   Mihomo 策略组 DAG（含 `GLOBAL`）、无损本地原始规则编辑器、`rule-providers`、诊断视图与

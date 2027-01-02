@@ -15,10 +15,11 @@ fn config() -> ClientConfig {
             tcp_buffer_kib: 8,
         },
         dns: DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: None,
-            cache_entries: 512,
+            cache_max_size: 512,
+            ..DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: Vec::new(),
         selected: String::new(),
@@ -180,6 +181,7 @@ fn a_cluster_preference_fills_only_an_unpinned_choice() {
         url: "https://feed.example.com/sub".into(),
         updated_at: "2026-01-01T00:00:00Z".into(),
         interval_secs: Some(60),
+        import_profile_network: false,
     });
     assert_eq!(projected.effective_interval_secs(), Some(60));
 

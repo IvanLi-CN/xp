@@ -28,14 +28,14 @@ README 均已明示。
   未知目标归一为 `PROXY` 并产生诊断。本地规则非法拒绝保存；订阅非法/不支持规则跳过并进入最多
   64 条诊断。规则上限按档位为 soft 4096 / hard 1024、单行 512 字节。
 - `Prepare` 构造 `RoutingSnapshot`，`Activate` 原子替换；既有流保留旧快照，新流使用新快照。
-  仅改变模式/规则或新增不相关端点池时保留 DNS 缓存与域名映射，实际 DNS 端点变化时才
-  `Resolver::clear()`。快照构造继承上一代 `HealthRegistry`，并只对确定选中的端点要求解析
+  仅改变模式/规则或新增不相关端点池时保留 DNS 缓存与映射，DNS 配置变化清空应答缓存，
+  端点切换清空缓存与映射。快照构造继承上一代 `HealthRegistry`，并只对确定选中的端点要求解析
   成功；动态组中暂时不可解析的成员跳过建池并由健康探测标为不健康。
-- DNS：`global` 经 `GLOBAL` 选中成员、有池的 `rule` 经当前选中端点，在隧道内 DNS-over-TCP；
-  `GLOBAL` 解析为 `REJECT` 或无可用成员时返回 `SERVFAIL`，不回退 WAN；`direct` / 无池规则集
-  经 WAN 直连同一 `dns.upstream`；DNS 请求不参与规则匹配。上游 A/AAAA 答案写入有界（soft 4096 /
-  hard 1024）、带 TTL 的 `IP → 域名` 关联表，TTL 0 仍以最小有界 TTL 写入关联但不进入应答缓存，
-  域名规则只依赖该关联，直接 IP / DoH / 未经过本地解析器的连接只匹配 IP/端口规则。
+- DNS/嗅探：按 ADR 0062 使用 Mihomo `dns`/`sniffer` 字段；解析器拆分为 Default / Direct / Proxy
+  Server 角色，上游默认直连并受 `SocketProtector` 保护，支持 `#DIRECT`/`#RULES`/`#<proxy>`、
+  `fallback-filter`、`nameserver-policy`、`enhanced-mode`（`fake-ip`/`redir-host`/`normal`）与
+  映射/fake-ip 池；规则匹配前执行 TCP TLS/HTTP/HTTP2 嗅探。`rule-set:` DNS/嗅探匹配器不支持，
+  校验期拒绝并进入 profile 诊断；profile `dns`/`sniffer` 仅在 `import_profile_network` 开启时导入。
 - 订阅：Mihomo `rules:` 导入到 `routing.subscription_rules`，刷新成功才替换，失败保留旧规则；
   本地 `routing.rules` 永不被订阅覆盖；集群投影不携带规则。Mihomo `mode:` 导入到
   `routing.mode`，使 `mode: rule` 的订阅应用后立即按规则分流。
@@ -56,9 +56,10 @@ README 均已明示。
   探测 URL 仅接受 `http`/`https`，`DIRECT` 解析结果含回环、私网、链路本地、CGNAT 或保留地址
   时跳过并记为不健康；健康按 `(endpoint, url)` 隔离，上一轮完成时间起算 interval；
   `load-balance` 仅接受 `round-robin`，其他策略在编译期报错。
-  上游 DNS 路由或快照切换时调用 `Resolver::clear_cache()` 仅刷新应答缓存，保留未过期的
-  `IP → 域名` 关联表；已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨
-  隧道解析返回的海外 GeoDNS 地址。
+  上游 DNS 路由或快照切换时调用 `Resolver::clear()` 同时清空应答缓存与映射；DNS 配置变化清空应答缓存，
+  映射与 fake-ip 池跨重载保留（切换 `normal`、离开 `fake-ip` 或 `fake-ip-range` 变化清空映射；
+  离开 `fake-ip` 清空池，`fake-ip-range` 变化重建池），代理端点切换清缓存与映射。
+  已知域名命中 `Direct` 时优先经受保护引导 DNS 解析直连，避免误拨隧道解析返回的海外 GeoDNS 地址。
   `url-test`/`fallback`/`load-balance` 按任一成员可能被选中来建池，`select`/`relay` 也按
   任一成员可能被回退选择来建池；`relay` 链式组不支持；解析失败的可选端点被排除，不会被动态组选中；组无可用成员时
   按 `REJECT` fail-closed，不回落 `DIRECT`；`select` 组自身的 `url` 不参与健康判定。
@@ -103,27 +104,30 @@ README 均已明示。
 `option profile 'auto'` 并由 procd 传入。profile 不写入 `config.json`，不进入集群投影。
 
 档位是上限而不是静默裁剪：`ClientConfig::validate_with(profile)` 检查
-`limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache_entries` 与规则编译上限；
+`limits.max_connections`、`limits.tcp_buffer_kib`、`dns.cache-max-size` 与规则编译上限；
 daemon 的启动、`PUT /api/config`、`PUT /api/routing`、`PUT /api/subscription`、导入/刷新、
 `apply_config` 与 core 的 `Prepare` 都走同一校验。数值上限错误包含字段、档位和上限，并提示
 `lower it or use a profile with a higher ceiling`；本地规则超过档位上限时报错包含 `routing.rules` 字段、
 档位名称与上限。
 
-| 项                          | soft  | hard |
-| --------------------------- | ----- | ---- |
-| `limits.max_connections`    | 10000 | 256  |
-| `limits.tcp_buffer_kib`     | 1024  | 16   |
-| `dns.cache_entries`         | 65536 | 512  |
-| 编译规则                    | 4096  | 1024 |
-| Domain Association          | 4096  | 1024 |
-| DNS 在途请求                | 64    | 16   |
-| 管理 API 并发连接           | 64    | 16   |
-| tokio worker 线程（每进程） | 默认  | 1    |
+| 项                          | soft   | hard   |
+| --------------------------- | ------ | ------ |
+| `limits.max_connections`    | 10000  | 256    |
+| `limits.tcp_buffer_kib`     | 1024   | 16     |
+| `dns.cache-max-size`        | 65536  | 512    |
+| 编译规则                    | 4096   | 1024   |
+| Redir-Host Mapping          | 4096   | 1024   |
+| Fake-IP 池（每方向）        | 1000   | 512    |
+| 嗅探失败缓存                | 128    | 128    |
+| 嗅探缓冲（每连接）          | 64 KiB | 16 KiB |
+| DNS 在途请求                | 64     | 16     |
+| 管理 API 并发连接           | 64     | 16     |
+| tokio worker 线程（每进程） | 默认   | 1      |
 
 实现位置：`profile.rs` 定义档位与自动判定；`main.rs` 解析 `--profile` 并按档位配置 tokio
 runtime；`config.rs` 的 `validate_with` 与 `routing.rs` 的 `compile_with_limit` 执行配置上限；
-`dns.rs` 的 `Resolver::with_profile` 设置 Domain Association 容量；`netstack.rs` 的
-`NetstackConfig.dns_inflight` 与 `daemon.rs` 的 permits 使用档位值；`/api/status` 返回解析后的
+`dns.rs` 的 `Resolver::with_config`/`Sniffer` 设置映射、fake-ip 池、嗅探失败缓存与缓冲容量；
+`netstack.rs` 的 `NetstackConfig.dns_inflight` 与 `daemon.rs` 的 permits 使用档位值；`/api/status` 返回解析后的
 `profile`。随包默认配置（256 连接 / 8 KiB / 512 缓存）在 `hard` 档合法。
 
 验证：`profile.rs` 单测覆盖 128/240 MiB 选 hard、512 MiB 选 soft、不可读回退 hard 与
@@ -136,7 +140,7 @@ agent VM 实跑（x86_64 musl）：
 - `--profile hard` 启动 daemon：`/api/status` 返回 `"profile":"hard"`，daemon 门禁全部通过
   （热切换、升级 9.9.9、坏 checksum 拒绝、失败脚本回滚 `rolled_back=true`）。
 - `--profile hard` 启动 core 跑 `routing-e2e`：`routing-e2e: PASS`。
-- 硬路由超限配置 `dns.cache_entries=1024`：启动被拒，输出
+- 硬路由超限配置 `dns.cache-max-size=1024`：启动被拒，输出
   `hard profile ceiling of 512; lower it or use a profile with a higher ceiling`，退出码 1。
 - 同一 4 GiB VM 不传 `--profile`：auto 解析为 `soft`，daemon 门禁通过。
 - 回归：`lan-e2e`、`s1-e2e`、`refresh-e2e`、`privilege-gate` 全部通过。
@@ -196,11 +200,14 @@ PROFILE=hard BIN=<target>/x86_64-unknown-linux-musl/release sh scripts/xp-client
 - 升级并发：升级锁被持有时 core 监控不退出 daemon，坏的首启才能走到回滚而不是先杀掉监督者。
 - 网页：改为每 2 秒轮询 `/api/status`，因为 `EventSource` 无法携带 `Authorization` 头，查询串令牌会进日志。
 - 网页：逐响应 CSP nonce、`default-src 'none'` 与 `connect-src 'self'`；订阅来源的字符串统一转义。
-- API：默认监听 `127.0.0.1:6170`；拒绝含 `***` 占位符的配置；变化字段进 `restart_required`；未认证连接限 64 并发、10 秒交付。
-- 配置校验：`tun.name`、`tun.mtu`、`limits`、`dns.upstream`、`selected` 等边界在加载与每次写入时走同一入口。
-- 引导解析：绑定 `wan_iface` 的明文 UDP 直查 `dns.upstream`，A 与 AAAA 并行发出
-  （各用独立 socket）、两次尝试、5 秒超时，不使用系统解析器，并记录所选地址。
-- DNS：TTL 0 不缓存、命中按剩余 TTL、1232 字节 TC、非 IN 回 NOTIMP、缓存键小写、`activate` 清缓存、同名合并与 leader 重选。
+- API：默认监听 `127.0.0.1:6170`；拒绝含 `***` 占位符的配置；`tun`/`limits`/`wan_iface`
+  变化进 `restart_required`，`dns`/`sniffer` 热切换；未认证连接限 64 并发、10 秒交付。
+- 配置校验：`tun.name`、`tun.mtu`、`limits`、Mihomo `dns`/`sniffer` 字段与 `selected`
+  等边界在加载与每次写入时走同一入口；`rule-set:` 匹配器在 DNS/嗅探配置中拒绝。
+- 引导解析：按 ADR 0062 解析器角色选择 `default-nameserver`/`proxy-server-nameserver`/
+  `direct-nameserver`，受 `SocketProtector` 保护，不使用系统解析器。
+- DNS：TTL 0 不缓存、命中按剩余 TTL、1232 字节 TC、非 IN 回 NOTIMP、缓存键小写、同名合并与
+  leader 重选；上游响应校验 ID/question 与 rcode 后采用，超时/错误按 fallback 规则处理。
 - 订阅：分享链接按出现次序生成稳定 id，百分号解码保留 `+` / `/` / `=`，缺失 SNI 回退主机名，非法 UUID 条目只跳过自身。
 - netstack：握手超时的 listener 会被回收；上下行两半都跑到完成，半关闭的请求仍能读完响应。
 - 门禁：bench 对吞吐、RSS 与丢包阈值做断言并以非零退出；daemon 脚本断言热切换、升级与回滚结果。
@@ -322,8 +329,9 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   （`protocol_version` + `request_id` + `operation`，`generation` 只在 `Activate` /
   `Rollback` 的负载中），但不复用其 `ProxySnapshot` 语义；v1 中只有 `Prepare` / `Activate` /
   `Status` / `Stop` 生效。
-- UDP 与 DNS：v1 只做 TCP 出口；DNS 在 core 本地应答，上游走隧道内 DNS-over-TCP；客户端自身
-  出站绑定 WAN 接口绕开 TUN。见 [ADR 0049](../../adr/0049-client-udp-and-dns-policy.md)。
+- UDP 与 DNS：v1 只做 TCP 出口；DNS 在 core 本地应答，按 ADR 0062 使用 Mihomo 解析器角色与增强模式；
+  客户端自身出站绑定 WAN 接口绕开 TUN。见 [ADR 0049](../../adr/0049-client-udp-and-dns-policy.md) 与
+  [ADR 0062](../../adr/0062-client-mihomo-dns-and-sniffing.md)。
 - 用户态栈：`smoltcp` 0.13.1（`std`、`medium-ip`、IPv4/IPv6、TCP/UDP/ICMP、`async`），
   自实现 `Device` 与 waker 桥接，不引第三方 wrapper；实测与理由见
   [ADR 0048](../../adr/0048-netstack-smoltcp.md)。缓冲按连接预分配，连接数显式封顶。
@@ -349,7 +357,8 @@ wire 绝对偏移，据此判定了"客户端与服务端 REALITY 不兼容"。�
   71，相对抽取前的 69 基线新增两个用例（目标地址分类、同池双目标）。
 - 按流目标 API：完成。`Pool::connect(&Target) -> Flow`；同池双目标用例通过。
 - `crates/xp-client` 取包层：完成。`PacketIo`、Linux opener、内存实现、双角色骨架。
-- `SO_BINDTODEVICE` 拨号：完成（TCP）。REALITY / SS2022 生效；hysteria2 与绑定同时设置时，校验拒绝、导入跳过。
+- `SO_BINDTODEVICE` 拨号：完成。REALITY / SS2022 走 TCP 绑定；hysteria2 的 QUIC UDP socket 由
+  `SocketProtector` 覆盖，可与 `wan_iface` 共存。
 - netstack 桥接：完成（ADR 0048）。smoltcp 0.13.1 + AnyIP；SYN 预扫描建监听、按流目标拨号、
   CUBIC 拥塞控制、连接空闲与握手超时回收。
 - DNS 子系统：完成（ADR 0049）。UDP 53 与 TCP 53 本地应答、TTL 缓存与合并、1232 字节 TC、
@@ -642,8 +651,9 @@ S0 的 5.29 MiB 基线内。
 - `store.rs`：进程级保存锁、每进程 staging 文件、`0600`、`sync_all`、原子 `rename` 与目录
   `fsync`。
 - `control.rs`：`Prepare` 接收完整客户端配置并构造 `RoutingSnapshot`（模式、规则与可选出站池）；
-  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；只有实际用于 DNS
-  上游的端点（或直连/拒绝路径）变化时才清空 DNS 缓存与 Domain Association；`Drain` /
+  `Activate` 通过 `arc-swap` 原子替换，既有流保持旧快照，新流使用新快照；DNS 配置变化清空应答缓存，
+  映射与 fake-ip 池跨重载保留（切换 `normal`、离开 `fake-ip` 或 `fake-ip-range` 变化清空映射；
+  离开 `fake-ip` 清空池，`fake-ip-range` 变化重建池），端点切换清空 DNS 缓存与映射；`Drain` /
   `Rollback` 在 v1 返回 not implemented。
 - `client-web/`：独立管理页前端工程（Vite + TypeScript）；产物由
   `scripts/build-client-page.mjs` 内联成 `crates/xp-client/src/ui.generated.html`，每 2 秒轮询
@@ -697,16 +707,19 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 仍未进 CI 的只有 `s1-bench.sh`（吞吐与 RSS 在共享 runner 上不可重复），继续只在 agent VM 与
 真机上执行。
 
-### 测试覆盖（本轮实测）
+### 测试覆盖
 
-- `cargo test -p xp-client`：167 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
-  配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰与 Domain Association）、netstack、
+- `cargo test -p xp-client --lib` 覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+  配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰、Redir-Host Mapping/Fake-IP 与嗅探）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
-- `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。
-- `cargo test -p xp-proxy`：60 passed。
+- `cargo test -p xp-transport` 与 `cargo test -p xp-proxy` 覆盖传输与代理回归。
 
 ### 与 SPEC 的已知差距
 
+- **Mihomo DNS/嗅探对齐（ADR 0062）**：已对齐（解析器角色、redir-host/fake-ip、
+  TUN/本地代理 preHandle 与嗅探、HTTP/2 HPACK Huffman 权威头、profile 显式导入、流级日志
+  与日志路径重建、VLAN/控制面拉取策略解析）。新配置只写 Mihomo 字段，旧 core 无法读取
+  缺少 `dns.upstream` 的文档，降级前需恢复旧字段；旧 core 忽略新增字段。
 - **订阅自动刷新**：已实现，证据见下方「订阅自动刷新（agent VM 门禁）」。
 - **计数跨重启**：取 REQ-UPGRADE 的上报路径。`/api/status` 新增 `counters`：`since` 由 core
   uptime 反推，`reset_at` 只在同一 daemon 观察到 core 的 pid 变化时出现；daemon 门禁在升级前

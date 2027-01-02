@@ -5,6 +5,7 @@ fn ctx<'a>(ip: &str, port: u16, domain: Option<&'a str>) -> FlowContext<'a> {
         dest: Some(ip.parse().expect("ip")),
         port,
         domain,
+        sniff_host: None,
         src: None,
         src_port: None,
         network: "tcp",
@@ -24,6 +25,7 @@ fn ctx_with<'a>(
         dest: Some(ip.parse().expect("ip")),
         port,
         domain,
+        sniff_host: None,
         src: src.map(|value| value.parse().expect("src")),
         src_port,
         network: "tcp",
@@ -242,4 +244,15 @@ fn lenient_domain_regex_missing_target_is_a_diagnostic() {
         compiled.decide(RoutingMode::Rule, &ctx("1.2.3.4", 80, Some("foo"))),
         PolicyTarget::Direct
     );
+}
+
+#[test]
+fn domain_regex_rejects_missing_or_extra_target_fields() {
+    for line in ["DOMAIN-REGEX,^foo,bar$", "DOMAIN-REGEX,^foo$,DIRECT,extra"] {
+        let config = RoutingConfig {
+            rules: vec![line.into()],
+            ..RoutingConfig::default()
+        };
+        assert!(config.compile().is_err(), "{line}");
+    }
 }

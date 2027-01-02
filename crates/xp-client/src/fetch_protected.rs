@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use http_body_util::BodyExt;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use tokio::net::TcpStream;
@@ -13,12 +14,16 @@ use xp_transport::SocketProtector;
 
 const DEFAULT_BOOTSTRAP_DNS: &str = "1.1.1.1:53";
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn fetch_once(
     url: &url::Url,
     headers: &[(String, String)],
     max_bytes: usize,
     protector: &dyn SocketProtector,
     dns_upstream: Option<SocketAddr>,
+    proxy_server_nameserver: &[String],
+    dns_policy: &BTreeMap<String, Vec<String>>,
+    default_nameserver: &[String],
     allow_internal: bool,
 ) -> Result<(u16, Option<String>, Vec<u8>)> {
     let scheme = url.scheme();
@@ -32,9 +37,18 @@ pub(super) async fn fetch_once(
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(host);
     let port = url.port_or_known_default().unwrap_or(443);
-    let addresses = resolve_protected(bare_host, port, protector, dns_upstream, allow_internal)
-        .await
-        .context("resolve subscription host")?;
+    let addresses = resolve_protected(
+        bare_host,
+        port,
+        protector,
+        dns_upstream,
+        proxy_server_nameserver,
+        dns_policy,
+        default_nameserver,
+        allow_internal,
+    )
+    .await
+    .context("resolve subscription host")?;
     let tcp = dial_protected(&addresses, protector).await?;
     let authority = if bare_host.contains(':') {
         format!("[{bare_host}]:{port}")
@@ -73,11 +87,15 @@ pub(super) async fn fetch_once(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn resolve_protected(
     host: &str,
     port: u16,
     protector: &dyn SocketProtector,
     dns_upstream: Option<SocketAddr>,
+    proxy_server_nameserver: &[String],
+    dns_policy: &BTreeMap<String, Vec<String>>,
+    default_nameserver: &[String],
     allow_internal: bool,
 ) -> Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<IpAddr>() {
@@ -89,11 +107,22 @@ async fn resolve_protected(
         }
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let upstream = dns_upstream.unwrap_or_else(|| {
+    let mut upstream = dns_upstream.unwrap_or_else(|| {
         DEFAULT_BOOTSTRAP_DNS
             .parse()
             .expect("default bootstrap dns")
     });
+    if let Some(address) = crate::dns_upstream::resolve_policy_or_entries(
+        dns_policy,
+        host,
+        proxy_server_nameserver,
+        default_nameserver,
+        Some(protector),
+    )
+    .await
+    {
+        upstream = address;
+    }
     let ips = crate::dns::resolve_host_protected(host, upstream, Some(protector)).await?;
     ensure!(!ips.is_empty(), "subscription host resolved to no address");
     if !allow_internal {

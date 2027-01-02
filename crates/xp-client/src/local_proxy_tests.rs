@@ -1,76 +1,25 @@
 use super::*;
-use crate::config::{ClientConfig, DnsConfig, LimitsConfig, TunConfig, build_routing_snapshot};
+use crate::config::{ClientConfig, DnsConfig, DnsEnhancedMode, build_routing_snapshot};
 use crate::profile::ResourceProfile;
-use crate::routing::{PolicyTarget, RoutingConfig, RoutingMode};
+use crate::routing::{PolicyTarget, RoutingMode};
+use crate::test_support::{
+    MockReply, NoopProtector, answer_server, config_with_mode, echo_origin as echo_server,
+    http_origin, spawn_dns, spawn_local_proxy_for_config,
+};
 use std::sync::atomic::AtomicUsize;
 
 fn direct_config(rules: Vec<String>, mode: RoutingMode) -> ClientConfig {
-    ClientConfig {
-        schema_version: 1,
-        wan_iface: None,
-        tun: TunConfig {
-            name: "xp0".into(),
-            mtu: 1420,
+    let mut config = config_with_mode(
+        DnsConfig {
+            cache_max_size: 128,
+            ..DnsConfig::default()
         },
-        limits: LimitsConfig {
-            max_connections: 256,
-            tcp_buffer_kib: 8,
-        },
-        dns: DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: None,
-            cache_entries: 128,
-        },
-        server: None,
-        endpoints: Vec::new(),
-        selected: String::new(),
-        subscription: None,
-        projection: None,
-        reality_private_key: None,
-        vlan_peer_private_key: None,
-        vlan_peer_name: None,
-        vlan_mounts: std::collections::BTreeMap::new(),
-        ingress: None,
-        routing: RoutingConfig {
-            mode,
-            rules,
-            ..Default::default()
-        },
-    }
-}
-
-async fn echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
-    let addr = listener.local_addr().expect("echo addr");
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let _ = stream.write_all(&buf[..n]).await;
-                }
-            });
-        }
-    });
-    addr
-}
-
-async fn http_origin() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("origin addr");
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
-                .await;
-        }
-    });
-    addr
+        Default::default(),
+        rules,
+        mode,
+    );
+    config.limits.max_connections = 256;
+    config
 }
 
 async fn start_proxy(cfg: &ClientConfig) -> (LocalProxyHandle, Arc<Metrics>) {
@@ -158,6 +107,52 @@ async fn socks5_connect_and_udp_associate_and_metrics() {
     assert_eq!(snap.bytes_to_lan, 5);
     assert_eq!(snap.connections_active, 0);
     proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn mapped_ip_direct_connects_by_domain() {
+    let echo = echo_server().await;
+    let dns_mock = spawn_dns(|name, qtype| {
+        if name == "mapped.example" && qtype == crate::dns_codec::TYPE_A {
+            Some(MockReply::Addresses(vec!["127.0.0.1".parse().unwrap()], 60))
+        } else {
+            Some(MockReply::Addresses(Vec::new(), 60))
+        }
+    })
+    .await;
+    let mut cfg = direct_config(
+        vec![
+            "DOMAIN-SUFFIX,mapped.example,DIRECT".into(),
+            "MATCH,REJECT".into(),
+        ],
+        RoutingMode::Rule,
+    );
+    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.nameserver = vec![format!("127.0.0.1:{}", dns_mock.addr.port())];
+    cfg.dns.direct_nameserver = vec![format!("127.0.0.1:{}", dns_mock.addr.port())];
+    let resolver = Arc::new(Resolver::with_config(
+        &cfg.dns,
+        &std::collections::BTreeMap::new(),
+        &cfg.sniffer,
+        &cfg.diagnostics,
+        ResourceProfile::Soft,
+    ));
+    resolver.seed_test_mapping("mapped.example", "198.51.100.42".parse().unwrap());
+    let (proxy, dispatcher, _metrics) =
+        spawn_local_proxy_for_config(&cfg, Arc::clone(&resolver), None).await;
+    dispatcher.set_resolver(Arc::clone(&resolver));
+    let (mut stream, status) = crate::test_support::socks5_connect(
+        proxy.local_addr(),
+        "198.51.100.42".parse().unwrap(),
+        echo.port(),
+    )
+    .await
+    .expect("socks5");
+    assert_eq!(status, 0);
+    stream.write_all(b"mapped").await.unwrap();
+    let mut back = [0u8; 6];
+    stream.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"mapped");
 }
 
 #[tokio::test]
@@ -269,6 +264,7 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
                 dest: None,
                 port: 443,
                 domain: Some("www.example.com"),
+                sniff_host: None,
                 src: None,
                 src_port: None,
                 network: "tcp",
@@ -302,6 +298,7 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
                 dest: None,
                 port: 443,
                 domain: Some("other.example"),
+                sniff_host: None,
                 src: None,
                 src_port: None,
                 network: "tcp",
@@ -334,6 +331,7 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
                 dest: None,
                 port: 443,
                 domain: Some("other.example"),
+                sniff_host: None,
                 src: None,
                 src_port: None,
                 network: "tcp",
@@ -351,58 +349,10 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
 }
 
-#[derive(Debug)]
-struct NoopProtector;
-
-impl xp_transport::SocketProtector for NoopProtector {
-    #[cfg(unix)]
-    fn protect_fd(&self, _fd: std::os::fd::RawFd, _is_ipv6: bool) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-async fn spawn_mock_a_dns(ip: std::net::Ipv4Addr) -> SocketAddr {
-    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock dns");
-    let addr = sock.local_addr().expect("mock dns addr");
-    tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            if n < 12 {
-                continue;
-            }
-            let mut pos = 12usize;
-            while pos < n && buf[pos] != 0 {
-                pos += 1 + usize::from(buf[pos]);
-            }
-            if pos + 5 > n {
-                continue;
-            }
-            let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
-            let qend = pos + 5;
-            let mut resp = Vec::with_capacity(qend + 16);
-            resp.extend_from_slice(&buf[..2]);
-            resp.extend_from_slice(&0x8180u16.to_be_bytes());
-            resp.extend_from_slice(&1u16.to_be_bytes());
-            resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
-            resp.extend_from_slice(&0u16.to_be_bytes());
-            resp.extend_from_slice(&0u16.to_be_bytes());
-            resp.extend_from_slice(&buf[12..qend]);
-            if qtype == 1 {
-                resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                resp.extend_from_slice(&ip.octets());
-            }
-            let _ = sock.send_to(&resp, peer).await;
-        }
-    });
-    addr
-}
-
 #[tokio::test]
 async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
     let echo = echo_server().await;
-    let mock_dns = spawn_mock_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+    let mock_dns = spawn_dns(answer_server("127.0.0.1")).await;
     let protector = NoopProtector;
     // Unreachable TEST-NET-2 IP simulates an overseas GeoDNS result from the tunnel resolver.
     let blackhole: IpAddr = "198.51.100.1".parse().unwrap();
@@ -410,7 +360,7 @@ async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
         &Target::new("cn.example", echo.port()),
         Some(blackhole),
         Some(&protector),
-        mock_dns,
+        mock_dns.addr,
     )
     .await
     .expect("must connect via bootstrap DNS loopback instead of blackhole");
@@ -561,43 +511,12 @@ async fn spawn_counting_tcp_a_dns(ip: std::net::Ipv4Addr) -> (SocketAddr, Arc<At
         while let Ok((mut stream, _)) = listener.accept().await {
             let q = Arc::clone(&q_bg);
             tokio::spawn(async move {
-                let mut len_buf = [0u8; 2];
-                if stream.read_exact(&mut len_buf).await.is_err() {
-                    return;
+                if crate::test_support::serve_dns_tcp_query(&mut stream, IpAddr::V4(ip))
+                    .await
+                    .is_ok()
+                {
+                    q.fetch_add(1, Ordering::SeqCst);
                 }
-                let qlen = usize::from(u16::from_be_bytes(len_buf));
-                let mut buf = vec![0u8; qlen];
-                if stream.read_exact(&mut buf).await.is_err() {
-                    return;
-                }
-                q.fetch_add(1, Ordering::SeqCst);
-                if buf.len() < 12 {
-                    return;
-                }
-                let mut pos = 12usize;
-                while pos < buf.len() && buf[pos] != 0 {
-                    pos += 1 + usize::from(buf[pos]);
-                }
-                if pos + 5 > buf.len() {
-                    return;
-                }
-                let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
-                let qend = pos + 5;
-                let mut resp = Vec::with_capacity(qend + 16);
-                resp.extend_from_slice(&buf[..2]);
-                resp.extend_from_slice(&0x8180u16.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                resp.extend_from_slice(&buf[12..qend]);
-                if qtype == 1 {
-                    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                    resp.extend_from_slice(&ip.octets());
-                }
-                let frame_len = (resp.len() as u16).to_be_bytes();
-                let _ = stream.write_all(&frame_len).await;
-                let _ = stream.write_all(&resp).await;
             });
         }
     });
@@ -797,4 +716,102 @@ async fn vlan_rule_mode_resolved_ip_overrides_reject_and_proxy_without_protector
     assert_eq!(metrics.snapshot().rejected_flows, 0);
     assert_eq!(protector.calls.load(Ordering::SeqCst), 0);
     proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn sniff_timeout_does_not_close_acknowledged_tunnel() {
+    let (echo, mut accepted) = signalling_echo_origin().await;
+    let mut cfg = direct_config(Vec::new(), RoutingMode::Direct);
+    cfg.sniffer = crate::config::SnifferConfig {
+        enable: true,
+        parse_pure_ip: true,
+        ..Default::default()
+    };
+    cfg.sniffer.sniff.tls.ports = Some(vec![echo.port()]);
+    let resolver = Arc::new(Resolver::with_config(
+        &cfg.dns,
+        &std::collections::BTreeMap::new(),
+        &cfg.sniffer,
+        &cfg.diagnostics,
+        ResourceProfile::Soft,
+    ));
+    let (proxy, _dispatcher, _metrics) = spawn_local_proxy_for_config(&cfg, resolver, None).await;
+
+    let mut http = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    let request = format!("CONNECT {echo} HTTP/1.1\r\nHost: {echo}\r\n\r\n");
+    http.write_all(request.as_bytes()).await.unwrap();
+    let mut hdr = [0u8; 64];
+    let n = tokio::time::timeout(Duration::from_secs(5), http.read(&mut hdr))
+        .await
+        .expect("read connect header")
+        .unwrap();
+    assert!(std::str::from_utf8(&hdr[..n]).unwrap().contains("200"));
+    tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+        .await
+        .expect("sniff timeout dials origin")
+        .expect("origin accepted");
+    tokio::time::timeout(Duration::from_secs(5), http.write_all(b"slow-http"))
+        .await
+        .expect("write http")
+        .unwrap();
+    let mut back = [0u8; 9];
+    tokio::time::timeout(Duration::from_secs(5), http.read_exact(&mut back))
+        .await
+        .expect("read http")
+        .unwrap();
+    assert_eq!(&back, b"slow-http");
+
+    let mut socks = TcpStream::connect(proxy.local_addr()).await.unwrap();
+    socks.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+    let mut greeting = [0u8; 2];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut greeting))
+        .await
+        .expect("read socks greeting")
+        .unwrap();
+    let mut req = vec![0x05, 0x01, 0x00, 0x01];
+    req.extend_from_slice(&[127, 0, 0, 1]);
+    req.extend_from_slice(&echo.port().to_be_bytes());
+    socks.write_all(&req).await.unwrap();
+    let mut reply = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut reply))
+        .await
+        .expect("read socks reply")
+        .unwrap();
+    assert_eq!(reply[1], 0x00);
+    tokio::time::timeout(Duration::from_secs(5), accepted.recv())
+        .await
+        .expect("sniff timeout dials origin")
+        .expect("origin accepted");
+    tokio::time::timeout(Duration::from_secs(5), socks.write_all(b"slow-socks"))
+        .await
+        .expect("write socks")
+        .unwrap();
+    let mut back = [0u8; 10];
+    tokio::time::timeout(Duration::from_secs(5), socks.read_exact(&mut back))
+        .await
+        .expect("read socks")
+        .unwrap();
+    assert_eq!(&back, b"slow-socks");
+    proxy.shutdown().await;
+}
+
+async fn signalling_echo_origin() -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
+    let addr = listener.local_addr().expect("echo addr");
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = tx.send(());
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = stream.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    (addr, rx)
 }

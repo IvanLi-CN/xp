@@ -53,6 +53,7 @@ pub struct RuntimeStatus {
 struct PendingSnapshot {
     generation: u64,
     snapshot: crate::dispatch::RoutingSnapshot,
+    config: ClientConfig,
 }
 
 /// Embeddable single-process client engine shared by desktop and mobile apps.
@@ -63,9 +64,9 @@ pub struct ClientRuntime {
     state: Mutex<RuntimeState>,
     pending: Mutex<Option<PendingSnapshot>>,
     protector: Mutex<Option<Arc<dyn SocketProtector>>>,
-    bootstrap_dns: SocketAddr,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
+    network: Mutex<Option<crate::dns::NetworkConfig>>,
     metrics: Arc<Metrics>,
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
@@ -85,19 +86,17 @@ impl ClientRuntime {
             options.protector.clone(),
         )
         .await?;
-        let bootstrap_dns = snapshot.dns_upstream;
-        let tunnel_dns: SocketAddr =
-            config.dns.upstream.parse().with_context(|| {
-                format!("dns.upstream {} is not host:port", config.dns.upstream)
-            })?;
         let active_protector = snapshot.protector.clone();
         let metrics = Arc::new(Metrics::new());
         let dispatcher = Arc::new(Dispatcher::new(snapshot));
-        let resolver = Arc::new(Resolver::with_profile(
-            tunnel_dns,
-            config.dns.cache_entries,
+        let resolver = Arc::new(Resolver::with_config(
+            &config.dns,
+            &config.routing.geoip,
+            &config.sniffer,
+            &config.diagnostics,
             options.profile,
         ));
+        dispatcher.set_resolver(Arc::clone(&resolver));
         let vlan_priority_cidrs = options
             .vlan_priority_cidrs
             .unwrap_or_else(local_proxy::empty_vlan_priority_cidrs);
@@ -131,9 +130,9 @@ impl ClientRuntime {
             state: Mutex::new(RuntimeState::Active),
             pending: Mutex::new(None),
             protector: Mutex::new(active_protector),
-            bootstrap_dns,
             dispatcher,
             resolver,
+            network: Mutex::new(Some(crate::dns::NetworkConfig::from_config(config))),
             metrics,
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
@@ -230,6 +229,7 @@ impl ClientRuntime {
         *self.pending.lock().expect("pending") = Some(PendingSnapshot {
             generation,
             snapshot,
+            config: config.clone(),
         });
         *self.state.lock().expect("state") = RuntimeState::Prepared;
         Ok(generation)
@@ -251,13 +251,17 @@ impl ClientRuntime {
         let dns_route = staged
             .snapshot
             .format_dns_route(&staged.snapshot.dns_route());
-        let cleared = self.dispatcher.replace(staged.snapshot);
-        if cleared {
-            self.resolver.clear_cache();
+        let dns_changed =
+            self.resolver
+                .apply_network_config(&self.network, &staged.config, self.profile);
+        let endpoint_changed = self.dispatcher.replace(staged.snapshot);
+        if endpoint_changed {
+            self.resolver.clear();
         }
         crate::client_log::info(format!(
             "runtime activated generation={generation} mode={mode:?} pools={pools} \
-             dns_route={dns_route} dns_cache_cleared={cleared}"
+             dns_route={dns_route} dns_state_cleared={}",
+            dns_changed || endpoint_changed
         ));
         self.generation.store(generation, Ordering::SeqCst);
         *self.state.lock().expect("state") = RuntimeState::Active;
@@ -286,7 +290,7 @@ impl ClientRuntime {
         crate::client_log::info(
             "runtime network changed: resetting pools, dns cache, and health state",
         );
-        self.resolver.clear_cache();
+        self.resolver.clear();
         self.dispatcher.reset_pools().await;
         let generation = self
             .prepare_inner(config, true, false, protector.clone())
@@ -327,9 +331,25 @@ impl ClientRuntime {
 
     /// Returns protected `no_proxy` fetch options matching this runtime's active protector.
     pub fn fetch_options(&self) -> FetchOptions {
+        let (proxy_server_nameserver, dns_policy, default_nameserver) = self
+            .network
+            .lock()
+            .expect("network")
+            .as_ref()
+            .map(|network| {
+                (
+                    network.dns.proxy_server_nameserver.clone(),
+                    network.dns.proxy_server_nameserver_policy.clone(),
+                    network.dns.default_nameserver.clone(),
+                )
+            })
+            .unwrap_or_default();
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
-            dns_upstream: Some(self.bootstrap_dns),
+            dns_upstream: Some(self.dispatcher.snapshot().dns_upstream),
+            proxy_server_nameserver,
+            dns_policy,
+            default_nameserver,
             skip_builtin_external_fetch: false,
         }
     }

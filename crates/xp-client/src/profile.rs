@@ -15,6 +15,9 @@ pub const HARD_MAX_TCP_BUFFER_KIB: usize = 16;
 pub const HARD_MAX_DNS_CACHE_ENTRIES: usize = 512;
 pub const HARD_MAX_RULES: usize = 1024;
 pub const HARD_DOMAIN_ENTRIES: usize = 1024;
+pub const HARD_FAKE_IP_ENTRIES: usize = 512;
+pub const HARD_SNIFFER_FAILURE_ENTRIES: usize = 128;
+pub const HARD_SNIFFER_BUFFER_BYTES: usize = 16 * 1024;
 pub const HARD_DNS_INFLIGHT: usize = 16;
 pub const HARD_HTTP_CONNECTIONS: usize = 16;
 
@@ -85,6 +88,24 @@ impl ResourceProfile {
         match self {
             Self::Soft => 4096,
             Self::Hard => HARD_DOMAIN_ENTRIES,
+        }
+    }
+
+    pub fn fake_ip_entries(self) -> usize {
+        match self {
+            Self::Soft => 1000,
+            Self::Hard => HARD_FAKE_IP_ENTRIES,
+        }
+    }
+
+    pub fn sniffer_failure_entries(self) -> usize {
+        HARD_SNIFFER_FAILURE_ENTRIES
+    }
+
+    pub fn sniffer_buffer_bytes(self) -> usize {
+        match self {
+            Self::Soft => 64 * 1024,
+            Self::Hard => HARD_SNIFFER_BUFFER_BYTES,
         }
     }
 

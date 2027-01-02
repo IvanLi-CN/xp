@@ -306,6 +306,7 @@ rules:
         url: "https://example.invalid/sub.yaml".to_owned(),
         updated_at: "2026-12-28T00:00:00Z".to_owned(),
         interval_secs: None,
+        import_profile_network: false,
     });
     crate::store::save(&path, &cfg).unwrap();
     let session = ClientSession::load_or_init(path, ResourceProfile::Soft).unwrap();
@@ -380,10 +381,11 @@ rules:
     let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     session.import_text_or_url(initial).await.unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.bootstrap_upstream = Some("127.0.0.1:9".to_owned());
+    cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:9".to_owned()];
     crate::store::save(&path, &cfg).unwrap();
     let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
-    // Point the active runtime at unreachable loopback DNS so reload fails resolving hostname.
+    // Point the active runtime at an unreachable non-loopback DNS so reload fails
+    // resolving hostname.
     let prot = xp_transport::socket_protector_fn(|_fd, _v6| {
         Err(std::io::Error::other("mock dns blocked"))
     });

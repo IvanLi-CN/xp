@@ -18,10 +18,11 @@ fn base_config() -> ClientConfig {
             tcp_buffer_kib: 8,
         },
         dns: DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: None,
-            cache_entries: 64,
+            cache_max_size: 64,
+            ..DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: Vec::new(),
         selected: String::new(),
@@ -77,6 +78,75 @@ async fn runtime_lifecycle_prepare_activate_and_packet_io() {
 }
 
 #[tokio::test]
+async fn endpoint_switch_clears_dns_mapping_and_cache() {
+    let mut cfg = base_config();
+    cfg.routing.mode = RoutingMode::Rule;
+    cfg.routing.rules = vec!["MATCH,PROXY".into()];
+    let endpoint = |id: &str| crate::config::Endpoint {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        node_id: None,
+        node_name: None,
+        region: None,
+        server: crate::config::ServerConfig {
+            address: "127.0.0.1:1".to_owned(),
+            transport: crate::config::TransportConfig::Ss2022 {
+                server_psk: "AQEBAQEBAQEBAQEBAQEBAQ==".to_owned(),
+                user_psk: "AgICAgICAgICAgICAgICAg==".to_owned(),
+            },
+            dialer_proxy: None,
+        },
+    };
+    cfg.endpoints = vec![endpoint("ep-a"), endpoint("ep-b")];
+    cfg.selected = "ep-a".to_owned();
+    let runtime = ClientRuntime::start(
+        &cfg,
+        RuntimeOptions {
+            profile: ResourceProfile::Soft,
+            protector: None,
+            local_proxy_listen: None,
+            vlan_priority_cidrs: None,
+            vlan_tcp_dialer: None,
+        },
+    )
+    .await
+    .expect("start runtime");
+    let ip = "198.51.100.7".parse::<std::net::IpAddr>().unwrap();
+    runtime.resolver().seed_test_mapping("mapped.example", ip);
+    runtime.resolver().seed_test_record("mapped.example", ip);
+    assert_eq!(
+        runtime.resolver().domain_for(ip).as_deref(),
+        Some("mapped.example")
+    );
+    let query = crate::dns_codec::build_query(0x1234, "mapped.example", crate::dns_codec::TYPE_A)
+        .expect("query");
+    assert!(
+        runtime
+            .resolver()
+            .cached(&query, crate::dns::UDP_LIMIT)
+            .is_some()
+    );
+
+    let mut next = cfg.clone();
+    next.selected = "ep-b".to_owned();
+    let generation = runtime
+        .prepare(&next)
+        .await
+        .expect("prepare endpoint switch");
+    runtime
+        .activate(generation)
+        .expect("activate endpoint switch");
+    assert!(runtime.resolver().domain_for(ip).is_none());
+    assert!(
+        runtime
+            .resolver()
+            .cached(&query, crate::dns::UDP_LIMIT)
+            .is_none()
+    );
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
 async fn failing_protector_blocks_dns_direct_and_fetch() {
     let deny = socket_protector_fn(|_fd, _v6| Err(io::Error::other("protect refused")));
 
@@ -105,6 +175,9 @@ async fn failing_protector_blocks_dns_direct_and_fetch() {
         &FetchOptions {
             protector: Some(deny),
             dns_upstream: Some("1.1.1.1:53".parse().unwrap()),
+            proxy_server_nameserver: Vec::new(),
+            dns_policy: Default::default(),
+            default_nameserver: Vec::new(),
             skip_builtin_external_fetch: false,
         },
     )

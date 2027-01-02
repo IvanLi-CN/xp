@@ -1,12 +1,14 @@
 //! Flow dispatch: every accepted socket becomes one routed outbound flow (ADR 0050).
 
+use crate::dns::Resolver;
 use crate::policy_groups::RouteDecision;
 use crate::routing::{CompiledRouting, FlowContext, PolicyTarget, ResolvedTarget, RoutingMode};
 use arc_swap::ArcSwap;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use tokio::net::TcpSocket;
 use tokio::sync::Notify;
 use xp_transport::{Flow, Pool, SocketProtector, Target};
@@ -36,6 +38,8 @@ pub struct RoutingSnapshot {
     pub protector: Option<Arc<dyn SocketProtector>>,
     /// Controlled bootstrap DNS upstream used when direct dials resolve hostnames under TUN.
     pub dns_upstream: SocketAddr,
+    /// Direct-dial resolver upstream from `direct-nameserver` (falls back to bootstrap).
+    pub direct_dns_upstream: SocketAddr,
     /// Identifies the selected endpoint without resolving it, so a mode/rule-only change does
     /// not discard the DNS cache while an endpoint replacement still does.
     pub endpoint_key: Option<String>,
@@ -130,6 +134,104 @@ pub(crate) fn log_flow_failure(
         std::time::Duration::from_secs(10),
         format!("{inbound} flow to {dest}{note} {ctx} failed: {err_text}{suffix}"),
     );
+}
+
+/// Emits one rate-limited flow decision line when `diagnostics.flow_decisions` is enabled.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn log_flow_decision(
+    inbound: &str,
+    src: Option<IpAddr>,
+    dst: &str,
+    host: Option<&str>,
+    sniff_host: Option<&str>,
+    sniff_source: Option<&str>,
+    resolved: Option<IpAddr>,
+    snapshot: &RoutingSnapshot,
+    decision: &RouteDecision,
+    context: &FlowContext<'_>,
+    resolver: &crate::dns::Resolver,
+) {
+    if !resolver.flow_decisions_enabled() {
+        return;
+    }
+    let Some(suppressed) = flow_limiter()
+        .lock()
+        .expect("flow limiter")
+        .check(Instant::now())
+    else {
+        return;
+    };
+    let matched = snapshot.rules.matched_rule(snapshot.mode, context);
+    let rule = matched
+        .map(|rule| format!("{}:{} \"{}\"", rule.source, rule.line, rule.raw))
+        .unwrap_or_else(|| "-".into());
+    let src = src.map(|ip| ip.to_string()).unwrap_or_else(|| "-".into());
+    let role = match (&decision.target, resolved) {
+        (ResolvedTarget::Direct, Some(_)) => "default+direct",
+        (ResolvedTarget::Direct, None) => "direct",
+        _ => "default",
+    };
+    let resolved = resolved
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|| "-".into());
+    let suffix = if suppressed > 0 {
+        format!(" (+{suppressed} suppressed)")
+    } else {
+        String::new()
+    };
+    crate::client_log::warn(format!(
+        "flow inbound={inbound} src={src} dst={dst} host={} sniff={} sniff_source={} \
+         resolved={resolved} rule={rule} {} dns={role}{suffix}",
+        host.unwrap_or("-"),
+        sniff_host.unwrap_or("-"),
+        sniff_source.unwrap_or("-"),
+        snapshot.format_route_context(decision),
+    ));
+}
+
+struct FlowDecisionLimiter {
+    tokens: f64,
+    last: Instant,
+    suppressed: u64,
+}
+
+impl FlowDecisionLimiter {
+    const CAPACITY: f64 = 20.0;
+    const REFILL_PER_SECOND: f64 = 10.0;
+
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: Self::CAPACITY,
+            last: now,
+            suppressed: 0,
+        }
+    }
+
+    fn check(&mut self, now: Instant) -> Option<u64> {
+        self.check_at(now)
+    }
+
+    fn check_at(&mut self, now: Instant) -> Option<u64> {
+        let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * Self::REFILL_PER_SECOND).min(Self::CAPACITY);
+            self.last = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            let suppressed = self.suppressed;
+            self.suppressed = 0;
+            Some(suppressed)
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        }
+    }
+}
+
+fn flow_limiter() -> &'static Mutex<FlowDecisionLimiter> {
+    static LIMITER: OnceLock<Mutex<FlowDecisionLimiter>> = OnceLock::new();
+    LIMITER.get_or_init(|| Mutex::new(FlowDecisionLimiter::new(Instant::now())))
 }
 
 impl RoutingSnapshot {
@@ -301,6 +403,7 @@ impl RoutingSnapshot {
 pub struct Dispatcher {
     snapshot: ArcSwap<RoutingSnapshot>,
     changed: Arc<Notify>,
+    resolver: OnceLock<Arc<Resolver>>,
 }
 
 impl Dispatcher {
@@ -308,7 +411,13 @@ impl Dispatcher {
         Self {
             snapshot: ArcSwap::from_pointee(snapshot),
             changed: Arc::new(Notify::new()),
+            resolver: OnceLock::new(),
         }
+    }
+
+    /// Attaches the runtime resolver so DIRECT dials use `direct-nameserver(-policy)`.
+    pub fn set_resolver(&self, resolver: Arc<Resolver>) {
+        let _ = self.resolver.set(resolver);
     }
 
     /// Installs a new snapshot for subsequent dials. Returns true when the selected endpoint
@@ -333,28 +442,9 @@ impl Dispatcher {
         self.snapshot.load_full().reset_pools().await;
     }
 
-    /// Opens one already-decided flow using the snapshot that chose its path.
-    pub async fn connect_routed(
-        &self,
-        snapshot: &RoutingSnapshot,
-        target: &Target,
-        decision: ResolvedTarget,
-    ) -> io::Result<Flow> {
-        self.connect_routed_flow(
-            snapshot,
-            target,
-            &RouteDecision {
-                target: decision,
-                dynamic_groups: Vec::new(),
-            },
-            None,
-        )
-        .await
-    }
-
     /// Opens one routed flow, reporting dial outcomes to dynamic groups and honoring local DNS.
     pub async fn connect_routed_flow(
-        &self,
+        self: &Arc<Self>,
         snapshot: &RoutingSnapshot,
         target: &Target,
         decision: &RouteDecision,
@@ -362,11 +452,35 @@ impl Dispatcher {
     ) -> io::Result<Flow> {
         match &decision.target {
             ResolvedTarget::Direct => {
+                let host = target
+                    .host
+                    .strip_prefix('[')
+                    .and_then(|value| value.strip_suffix(']'))
+                    .unwrap_or(&target.host);
+                if host.parse::<IpAddr>().is_err()
+                    && let Some(resolver) = self.resolver.get()
+                {
+                    let resolved = resolver.resolve_direct_hosts(host, self).await;
+                    if !resolved.is_empty() {
+                        let addresses: Vec<SocketAddr> = resolved
+                            .into_iter()
+                            .map(|ip| SocketAddr::new(ip, target.port))
+                            .collect();
+                        return direct_connect_addresses_with_timeout(
+                            &addresses,
+                            host,
+                            snapshot.protector.as_deref(),
+                            DIRECT_DIAL_TIMEOUT,
+                            Some(DIRECT_DIAL_TIMEOUT),
+                        )
+                        .await;
+                    }
+                }
                 direct_connect_with_fallback(
                     target,
                     fallback_direct_ip,
                     snapshot.protector.as_deref(),
-                    snapshot.dns_upstream,
+                    snapshot.direct_dns_upstream,
                 )
                 .await
             }
@@ -468,6 +582,61 @@ impl Dispatcher {
                     pool.connect(target)
                         .await
                         .map_err(|error| io::Error::other(error.to_string()))
+                }
+            }
+        }
+    }
+
+    /// Connects one DNS server through the egress selected by its config fragment
+    /// (`DIRECT`, `#RULES`, or a named proxy/group).
+    pub(crate) async fn connect_dns_egress(
+        &self,
+        target: &Target,
+        egress: &crate::dns_plan::DnsEgress,
+    ) -> io::Result<Flow> {
+        use crate::dns_plan::DnsEgress;
+        let snapshot = self.snapshot.load_full();
+        match egress {
+            DnsEgress::Direct => {
+                direct_connect(
+                    target,
+                    snapshot.protector.as_deref(),
+                    snapshot.direct_dns_upstream,
+                )
+                .await
+            }
+            DnsEgress::Rules => self.connect_dns(target).await,
+            DnsEgress::Proxy(name) => {
+                let resolved = if snapshot.pools.contains_key(name) {
+                    ResolvedTarget::Endpoint(name.clone())
+                } else {
+                    snapshot
+                        .rules
+                        .resolve_readonly(&PolicyTarget::Group(name.clone()))
+                };
+                match resolved {
+                    ResolvedTarget::Direct => {
+                        direct_connect(
+                            target,
+                            snapshot.protector.as_deref(),
+                            snapshot.direct_dns_upstream,
+                        )
+                        .await
+                    }
+                    ResolvedTarget::Endpoint(id) => connect_pool(&snapshot, &id, target)
+                        .await
+                        .map_err(|error| io::Error::other(error.to_string())),
+                    ResolvedTarget::Proxy => {
+                        let id = snapshot.selected_endpoint.as_deref().ok_or_else(|| {
+                            io::Error::other("no endpoint configured for DNS upstream")
+                        })?;
+                        connect_pool(&snapshot, id, target)
+                            .await
+                            .map_err(|error| io::Error::other(error.to_string()))
+                    }
+                    ResolvedTarget::Reject => {
+                        Err(io::Error::other("DNS upstream rejected by policy"))
+                    }
                 }
             }
         }
@@ -620,4 +789,22 @@ pub(crate) async fn direct_connect_addresses_with_timeout(
         }
     }
     Err(last_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn flow_limiter_token_bucket_reports_suppressed() {
+        let start = Instant::now();
+        let mut limiter = FlowDecisionLimiter::new(start);
+        for _ in 0..20 {
+            assert_eq!(limiter.check_at(start), Some(0));
+        }
+        assert_eq!(limiter.check_at(start), None);
+        assert_eq!(limiter.check_at(start), None);
+        assert_eq!(limiter.check_at(start + Duration::from_secs(1)), Some(2));
+    }
 }

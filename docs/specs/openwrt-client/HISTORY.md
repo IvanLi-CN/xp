@@ -1,5 +1,23 @@
 # OpenWrt 客户端与网页管理面历史
 
+## 2027-01-01：Mihomo DNS、域名还原与嗅探合同对齐（ADR 0062）
+
+- 新增 [ADR 0062](../../adr/0062-client-mihomo-dns-and-sniffing.md)，取代 ADR 0049 第 3/4 条、第 6 条引导解析路径、第
+  7 条与 ADR 0054 第 6 条及第 2 条中的 `Reject` 时序约束；同步 `openwrt-client` 与 `desktop-mobile-client` 的
+  SPEC/IMPLEMENTATION/HISTORY 及 `GLOSSARY.md`。
+- `REQ-DNS` 更新为 Mihomo 对齐契约：上游 DNS 默认直连并受 `SocketProtector` 保护、`nameserver`/`fallback`/
+  `fallback-filter`/`nameserver-policy` 分流、`respect-rules` 与 `#RULES`/`#<proxy>`（代理上游强制
+  DNS-over-TCP）、**Default Resolver** / **Direct Resolver** / **Proxy Server Resolver** 三角色、
+  `enhanced-mode`（`fake-ip`/`redir-host`/`normal`）、映射与 fake-ip 池不随 TTL 过期、规则匹配前 TCP TLS/HTTP 嗅探与
+  **Rule Host**/GEOIP 解析语义、DNS/嗅探热重载。
+- 配置合同新增 Mihomo `dns`/`sniffer` 字段、`subscription.import_profile_network` 显式导入开关与
+  `diagnostics.flow_decisions`；旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作为迁移输入
+  （`bootstrap_upstream` 同时映射到 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`），
+  新文档只写新字段；旧 core 降级前需在 `dns` 中恢复 `upstream` 与 `cache_entries`（可选 `bootstrap_upstream`）。
+- `REQ-PROFILE` 更新为 `dns.cache-max-size`、Redir-Host Mapping（4096/1024）、Fake-IP 池（1000/512）与嗅探失败缓存
+  （128）上限；`PUT /api/config` 的 `restart_required` 不再包含 `dns`/`sniffer`。
+- 实现已交付：DNS/嗅探对齐、解析器角色、热重载与诊断日志已落地，验证与差距记录见 IMPLEMENTATION.md。
+
 ## 2026-12-26：PR #587 六次评审整改
 
 - 路由 API：`PUT /api/routing` 的 `selected` 与 `group_selections.GLOBAL` 双向同步，冲突请求拒绝；

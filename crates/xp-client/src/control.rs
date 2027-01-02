@@ -49,6 +49,7 @@ pub struct CoreState {
     pending: Mutex<Option<PendingSnapshot>>,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<crate::dns::Resolver>,
+    network: Mutex<Option<crate::dns::NetworkConfig>>,
     pub vlan_manager: Arc<VlanManager>,
     profile: ResourceProfile,
     pub shutdown: Notify,
@@ -86,6 +87,7 @@ impl CoreState {
             pending: Mutex::new(None),
             dispatcher,
             resolver,
+            network: Mutex::new(None),
             vlan_manager,
             profile,
             shutdown: Notify::new(),
@@ -333,6 +335,9 @@ async fn dispatch(frame: &[u8], attached_fd: Option<OwnedFd>, state: &CoreState)
             }
             let entry = pending.take().expect("generation matched");
             drop(pending);
+            state
+                .resolver
+                .apply_network_config(&state.network, &entry.config, state.profile);
             if state.dispatcher.replace(entry.snapshot) {
                 state.resolver.clear();
             }
@@ -397,7 +402,14 @@ fn sync_core_vlan_manager(state: &CoreState, config: &ClientConfig) {
     state.vlan_manager.notify_network_changed(protector);
     state
         .vlan_manager
-        .set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), false);
+        .set_bootstrap_dns(Some(state.dispatcher.snapshot().dns_upstream), false);
+    state
+        .vlan_manager
+        .set_proxy_server_nameserver(config.dns.proxy_server_nameserver.clone());
+    state.vlan_manager.set_proxy_dns_policy(
+        config.dns.proxy_server_nameserver_policy.clone(),
+        config.dns.default_nameserver.clone(),
+    );
     let vlans = config
         .projection
         .as_ref()
@@ -597,10 +609,11 @@ mod tests {
                 tcp_buffer_kib: 8,
             },
             dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                bootstrap_upstream: None,
-                cache_entries: 64,
+                cache_max_size: 64,
+                ..DnsConfig::default()
             },
+            sniffer: Default::default(),
+            diagnostics: Default::default(),
             server: None,
             endpoints: Vec::new(),
             selected: String::new(),
@@ -685,10 +698,11 @@ mod tests {
                 tcp_buffer_kib: 8,
             },
             dns: DnsConfig {
-                upstream: "1.1.1.1:53".into(),
-                bootstrap_upstream: None,
-                cache_entries: 64,
+                cache_max_size: 64,
+                ..DnsConfig::default()
             },
+            sniffer: Default::default(),
+            diagnostics: Default::default(),
             server: None,
             endpoints: vec![Endpoint {
                 id: "ep-hy2".into(),

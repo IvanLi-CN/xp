@@ -1,6 +1,6 @@
 //! End-to-end tests covering System Proxy, UtunPacketIo TUN + DNS + SS2022, and shell prefs.
 
-use crate::config::{ClientIngressMode, Endpoint, ServerConfig, TransportConfig};
+use crate::config::{ClientIngressMode, DnsEnhancedMode, Endpoint, ServerConfig, TransportConfig};
 use crate::profile::ResourceProfile;
 use crate::routing::RoutingMode;
 use crate::session::ClientSession;
@@ -100,7 +100,11 @@ async fn spawn_ss2022_server(
                         if ip_addr.ip() == IpAddr::V4(Ipv4Addr::from(FAKE_DNS_IP))
                             && ip_addr.port() == 53 =>
                     {
-                        let _ = serve_mock_dns_tcp(&mut session).await;
+                        let _ = crate::test_support::serve_dns_tcp_query(
+                            &mut session,
+                            IpAddr::V4(Ipv4Addr::from(FAKE_ORIGIN_IP)),
+                        )
+                        .await;
                     }
                     SsAddress::Ip(ip_addr)
                         if ip_addr.ip() == IpAddr::V4(Ipv4Addr::from(FAKE_ORIGIN_IP))
@@ -128,77 +132,22 @@ async fn spawn_ss2022_server(
                                 tokio::io::copy_bidirectional(&mut session, &mut upstream).await;
                         }
                     }
+                    SsAddress::Domain(host, _port) if host.ends_with(".proxied.test") => {
+                        let mut req = [0u8; 512];
+                        let n = session.read(&mut req).await.unwrap_or(0);
+                        if n > 0 {
+                            let body = b"tun-ss2022-ok";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = session.write_all(resp.as_bytes()).await;
+                            let _ = session.write_all(body).await;
+                            let _ = session.shutdown().await;
+                        }
+                    }
                     _ => {}
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
-async fn serve_mock_dns_tcp<S>(stream: &mut S) -> io::Result<()>
-where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
-{
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let qlen = usize::from(u16::from_be_bytes(len_buf));
-    let mut query = vec![0u8; qlen];
-    stream.read_exact(&mut query).await?;
-    let qend = query_question_end(&query).ok_or_else(|| io::Error::other("bad dns query"))?;
-    let mut resp = Vec::with_capacity(qend + 16);
-    resp.extend_from_slice(&query[..2]);
-    resp.extend_from_slice(&0x8180u16.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes());
-    resp.extend_from_slice(&0u16.to_be_bytes());
-    resp.extend_from_slice(&0u16.to_be_bytes());
-    resp.extend_from_slice(&query[12..qend]);
-    resp.extend_from_slice(&[0xC0, 0x0C]);
-    resp.extend_from_slice(&1u16.to_be_bytes()); // A
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
-    resp.extend_from_slice(&4u16.to_be_bytes());
-    resp.extend_from_slice(&FAKE_ORIGIN_IP);
-    let rlen = (resp.len() as u16).to_be_bytes();
-    stream.write_all(&rlen).await?;
-    stream.write_all(&resp).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-fn query_question_end(msg: &[u8]) -> Option<usize> {
-    let mut pos = 12usize;
-    while pos < msg.len() {
-        let len = usize::from(msg[pos]);
-        if len == 0 {
-            return (pos + 5 <= msg.len()).then_some(pos + 5);
-        }
-        pos += 1 + len;
-    }
-    None
-}
-
-async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("origin addr");
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n > 0 {
-                    let body = b"origin-ok";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.write_all(body).await;
-                    let _ = stream.shutdown().await;
                 }
             });
         }
@@ -209,14 +158,21 @@ async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
 #[tokio::test]
 async fn system_proxy_e2e_routes_ss2022_and_direct_with_metrics() {
     let dir = scratch_dir("sysproxy");
-    let (origin_addr, origin_task) = spawn_echo_http_origin().await;
+    let (origin_addr, origin_task) = crate::test_support::spawn_http_origin("origin-ok").await;
     let (ss_addr, ss_task) = spawn_ss2022_server(Some(origin_addr)).await;
     let mixed_listen = pick_free_loopback_port();
 
     let mut session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let cfg = session.config().clone();
-    assert_eq!(cfg.dns.bootstrap_upstream.as_deref(), Some("223.5.5.5:53"));
+    assert_eq!(
+        cfg.dns.proxy_server_nameserver.first().map(String::as_str),
+        Some("223.5.5.5:53")
+    );
+    assert_eq!(
+        cfg.dns.direct_nameserver.first().map(String::as_str),
+        Some("223.5.5.5:53")
+    );
 
     session
         .update_ingress_prefs(|ingress| {
@@ -318,7 +274,7 @@ async fn persisted_shell_prefs_and_hard_profile_roundtrip() {
     let mut small = session.config().clone();
     small.limits.max_connections = 64;
     small.limits.tcp_buffer_kib = 8;
-    small.dns.cache_entries = 256;
+    small.dns.cache_max_size = 256;
     crate::store::save(&cfg_path, &small).unwrap();
     let mut session = ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).unwrap();
     session
@@ -336,7 +292,7 @@ async fn persisted_shell_prefs_and_hard_profile_roundtrip() {
     assert!(view.launch_at_login);
     assert!(view.low_memory_hard);
     assert_eq!(view.bootstrap_dns, "223.5.5.5:53");
-    assert_eq!(view.tunnel_dns, "1.1.1.1:53");
+    assert_eq!(view.tunnel_dns, "223.5.5.5:53");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -434,18 +390,17 @@ fn pump_utun_peer(peer_fd: &OwnedFd, dev: &mut VecDevice) {
 }
 
 #[tokio::test]
-async fn tun_utun_dns_domain_association_routes_via_ss2022() {
+async fn tun_utun_fake_ip_prehandle_routes_via_ss2022() {
     let dir = scratch_dir("tun");
     let (ss_addr, ss_task) = spawn_ss2022_server(None).await;
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.upstream = "198.51.100.53:53".to_owned();
-    cfg.dns.bootstrap_upstream = Some("198.51.100.53:53".to_owned());
+    cfg.dns.enhanced_mode = DnsEnhancedMode::FakeIp;
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
-    // MATCH,REJECT guarantees TCP only succeeds if DNS populated DomainAssociation.
+    // MATCH,REJECT guarantees TCP only succeeds if fake-ip preHandle recovered the host.
     cfg.routing.rules = vec![
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
@@ -501,33 +456,37 @@ async fn tun_utun_dns_domain_association_routes_via_ss2022() {
         u.send_slice(&query, IpEndpoint::new(IpAddress::v4(10, 0, 0, 1), 53))
             .unwrap();
     }
-    let mut dns_ok = false;
+    let mut fake_target: Option<[u8; 4]> = None;
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline && !dns_ok {
+    while Instant::now() < deadline && fake_target.is_none() {
         let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
         iface.poll(now, &mut dev, &mut sockets);
         pump_utun_peer(&peer_fd, &mut dev);
         let u = sockets.get_mut::<udp::Socket>(udp_h);
         if let Ok((data, _)) = u.recv()
             && data.len() >= 4
-            && data[data.len() - 4..] == FAKE_ORIGIN_IP
         {
-            dns_ok = true;
-            break;
+            let ip = [
+                data[data.len() - 4],
+                data[data.len() - 3],
+                data[data.len() - 2],
+                data[data.len() - 1],
+            ];
+            if ip[0] == 198 && ip[1] == 18 {
+                fake_target = Some(ip);
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    assert!(dns_ok, "expected DNS A answer 198.51.100.42 over utun");
+    let fake_target = fake_target.expect("expected fake-ip DNS answer over utun");
 
-    // Phase 2: TCP HTTP request from 10.0.0.2 -> 198.51.100.42:8080.
+    // Phase 2: TCP HTTP request from 10.0.0.2 -> fake IP:8080.
     {
         let t = sockets.get_mut::<tcp::Socket>(tcp_h);
         t.connect(
             iface.context(),
-            IpEndpoint::new(
-                IpAddress::Ipv4(Ipv4Address::from_octets(FAKE_ORIGIN_IP)),
-                8080,
-            ),
+            IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_octets(fake_target)), 8080),
             40001,
         )
         .unwrap();
@@ -578,12 +537,20 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
     let session =
         ClientSession::load_or_init(dir.join("config.json"), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
-    cfg.dns.upstream = "198.51.100.53:53".to_owned();
-    cfg.dns.bootstrap_upstream = Some("198.51.100.53:53".to_owned());
+    cfg.dns.nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.fallback.clear();
+    cfg.dns.fallback_filter.geoip = false;
+    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.respect_rules = true;
+    cfg.dns.proxy_server_nameserver = vec!["198.51.100.53:53".to_owned()];
+    cfg.dns.direct_nameserver = vec!["198.51.100.53:53".to_owned()];
     cfg.endpoints = vec![ss_endpoint(ss_addr)];
     cfg.selected = "ep-ss-e2e".to_owned();
+    cfg.sniffer.enable = true;
+    cfg.sniffer.sniff.http.ports = Some(vec![8081]);
     cfg.routing.mode = RoutingMode::Rule;
     cfg.routing.rules = vec![
+        "IP-CIDR,198.51.100.53/32,PROXY".to_owned(),
         "DOMAIN-SUFFIX,proxied.test,PROXY".to_owned(),
         "MATCH,REJECT".to_owned(),
     ];
@@ -699,6 +666,53 @@ async fn tun_netstack_routes_replies_to_lan_source_outside_tun_subnet() {
         "expected tun-ss2022-ok for 192.0.2.20 source, got: {resp_text}"
     );
 
+    // Phase 3: unmapped IP + HTTP Host must recover the domain through TUN sniffing.
+    let tcp_h2 = sockets.add(tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 4096]),
+        tcp::SocketBuffer::new(vec![0; 4096]),
+    ));
+    {
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h2);
+        t.connect(
+            iface.context(),
+            IpEndpoint::new(
+                IpAddress::Ipv4(Ipv4Address::from_octets([198, 51, 100, 43])),
+                8081,
+            ),
+            40003,
+        )
+        .unwrap();
+    }
+    let mut sent = false;
+    let mut received = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        let now = SmolInstant::from_millis(start.elapsed().as_millis() as i64);
+        iface.poll(now, &mut dev, &mut sockets);
+        pump_utun_peer(&peer_fd, &mut dev);
+        let t = sockets.get_mut::<tcp::Socket>(tcp_h2);
+        if !sent && t.can_send() {
+            t.send_slice(b"GET / HTTP/1.1\r\nHost: lan.proxied.test\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            sent = true;
+        }
+        if t.can_recv() {
+            let mut tmp = [0u8; 512];
+            if let Ok(n) = t.recv_slice(&mut tmp) {
+                received.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if String::from_utf8_lossy(&received).contains("tun-ss2022-ok") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        String::from_utf8_lossy(&received).contains("tun-ss2022-ok"),
+        "expected sniffed Host to reach proxy: {}",
+        String::from_utf8_lossy(&received)
+    );
+
     session.disconnect().await;
     ss_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -803,10 +817,11 @@ async fn snapshot_dialer_proxy_tunnels_two_ss2022_hops_end_to_end() {
             tcp_buffer_kib: 16,
         },
         dns: crate::config::DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: Some("223.5.5.5:53".into()),
-            cache_entries: 512,
+            cache_max_size: 512,
+            ..crate::config::DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: vec![
             mk_ep("hop-ss", hop_addr, None),

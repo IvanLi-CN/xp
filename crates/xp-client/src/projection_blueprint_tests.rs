@@ -417,10 +417,11 @@ fn blueprint_policy_merges_ipv6_hy2_by_sni_and_synthesizes_relay_chains() {
             tcp_buffer_kib: 16,
         },
         dns: crate::config::DnsConfig {
-            upstream: "1.1.1.1:53".into(),
-            bootstrap_upstream: Some("223.5.5.5:53".into()),
-            cache_entries: 512,
+            cache_max_size: 512,
+            ..crate::config::DnsConfig::default()
         },
+        sniffer: Default::default(),
+        diagnostics: Default::default(),
         server: None,
         endpoints: policy_eps,
         selected: "us5-r".into(),

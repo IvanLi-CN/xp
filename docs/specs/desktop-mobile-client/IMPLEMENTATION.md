@@ -31,10 +31,11 @@
   `SocketProtector`、`FnSocketProtector`、`InterfaceSocketProtector` 与
   `IfIndexSocketProtector`，覆盖 `xp-transport` TCP、`xp-proxy-core` `Hysteria2` QUIC UDP
   （`Client::connect_with_protector`）、引导 DNS、`direct_connect` 及
-  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 分离
-  `bootstrap_upstream`（默认 `223.5.5.5:53`，仅终端无保护系统代理模式允许回退系统解析器）与
-  隧道内 `upstream`（默认 `1.1.1.1:53`）；解除 `config.rs`/`daemon_util.rs` 中 `Hysteria2` 与
-  `wan_iface` 互斥；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
+  `fetch.rs`/`fetch_protected.rs` 的 `no_proxy` 受保护拉取；终端 `DnsConfig` 使用 Mihomo 字段：
+  `nameserver` 默认 `223.5.5.5:53`，终端默认配置显式设置 `fallback: 1.1.1.1:53`，
+  `proxy-server-nameserver`/`direct-nameserver` 默认 `223.5.5.5:53`；旧 `upstream`/
+  `bootstrap_upstream` 仅作迁移输入；`Hysteria2` QUIC UDP 经 `SocketProtector`/WAN 接口绑定，
+  保留 `dialer_proxy` TCP 链式排除；`health.rs` 代理成员探测直接经候选隧道传主机名、仅 `DIRECT` 探测走受保护
   直连解析；macOS `net_route` `IfIndexSocketProtector`（含 3 秒物理上联变化监听与连接池刷新）
   与 Android `AndroidSocketProtector`（fail-closed 调用 `VpnService.protect(fd)`）已落地；待
   真实 Wi-Fi/Android 设备联调）。
@@ -95,13 +96,16 @@
   补齐 `quota{}` 反序列化、持久化缓存与切换 Mihomo 时清空；`ClientConfig` 保持
   `schema_version: 1` 兼容并支持可选 `ingress` 块；`store::ensure_device_id` 落地原子 `0600`
   持久化；macOS Keychain 与 Android 应用私有沙箱路径已接入，Keychain 实机读写待人工确认）。
+- `REQ-DMC-DNS`：核心已实现（ADR 0062：Mihomo 字段与旧字段迁移、三角色解析器与上游直连/
+  `#RULES`/代理 TCP、`redir-host` 映射与 `fake-ip` 池、TUN/本地代理 `preHandle` 与
+  TLS/HTTP1/HTTP2 嗅探、`RuleHost`、热重载、profile 显式导入、流级日志与 `client_log` 路径重建）。
 
 ## Planned Delivery Phases
 
 1. **核心底座准备**：隔离 `xp-transport` 的服务端 `reality_tls::accept`（`rustls/aws_lc_rs`
    与 `rcgen`），抽象并接入 `SocketProtector`（覆盖 TCP、QUIC UDP、引导 DNS、健康探测与
    `fetch.rs` `no_proxy` 拉取），调整 `health.rs` 使代理成员探测直接经候选隧道传主机名
-   （仅 `DIRECT` 探测走受保护直连解析），解除 `config.rs` 中 `Hysteria2` 绑定互斥；补齐
+   （仅 `DIRECT` 探测走受保护直连解析），Hysteria2 QUIC UDP 经 `SocketProtector` 绑定；补齐
    `ProjectionDocument`/`ProjectionState` 的 `quota{}` 持久化；从 `xp-client` 提取同进程
    `ClientRuntime`；新增回环 `HTTP/SOCKS5` 混合代理入口并补齐 `no-resolve` 保留、惰性受控
    解析、`direct_connect` 域名拨号及共享 `Metrics` 记账。
@@ -115,11 +119,15 @@
 4. **macOS 可选 `Privileged TUN Helper`**：实现最小化 `launchd` root helper、对端身份校验
    与经 `SCM_RIGHTS` 移交 `utun` fd（4 字节协议族头与 `PacketIo` / `smoltcp` 留主进程）、
    `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定及控制断开确定性回滚。
+5. **Mihomo DNS 与嗅探对齐（ADR 0062）**：落地 Mihomo 字段配置与旧字段迁移、`DefaultResolver`/`DirectHostResolver`/
+   `ProxyServerHostResolver` 三角色、上游默认直连与 `#RULES`/代理 DNS-over-TCP、`redir-host` 映射与 `fake-ip` 池、TUN/混
+   合代理 `preHandle` 与 TCP TLS/HTTP 嗅探、`RuleHost` 与 GEOIP 解析语义、DNS/嗅探热重载、Mihomo profile `dns`/
+   `sniffer` 显式导入、流级决策日志与 `client_log` 路径重建。
 
 ## Known Boundaries and Risks
 
-- **仅代理 TCP 与隧道内 DNS**：沿用 OpenWrt 客户端策略，非 DNS UDP 不中继（强依赖原生 UDP
-  的游戏与实时语音暂不可用）；后续如需补齐，应作为独立主题设计。
+- **仅代理 TCP，不做非 DNS UDP 中继与 QUIC 嗅探**：沿用 OpenWrt 客户端策略，非 DNS UDP 不中继（强依赖原生 UDP 的游戏与实时语音暂不可用）；DNS 上游与
+  域名还原按 ADR 0062 的 preHandle/嗅探执行，后续如需 UDP 中继应作为独立主题设计。
 - **Slint 多行大文本规则编辑**：大量 Mihomo 本地规则文本的编辑与滚动性能需在实现阶段实测，
   必要时提供分页、筛选或外部编辑器协同兜底。
 - **Android 厂商后台省电策略**：不同厂商 ROM 可能激进回收后台进程，需在界面内提供明确的前台
@@ -130,6 +138,9 @@
   Homebrew Cask 或系统提示确认，打包文档需如实写明该行为。
 - **物理网络切换与睡眠唤醒**：`utun` 与 `IP_BOUND_IF` 在 Wi-Fi 切换、VPN 重连或合盖唤醒后
   必须重建绑定并重置失效连接池。
+- **降级到不支持 ADR 0062 的旧客户端**：恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/
+  `dns.cache_entries` 字段（`dns.bootstrap_upstream` 可选）即可；旧 core 忽略新增字段，无需删除
+  `sniffer`/`diagnostics.flow_decisions`/`subscription.import_profile_network`。
 
 ## Remaining Gaps
 

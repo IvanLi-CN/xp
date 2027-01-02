@@ -1,0 +1,318 @@
+//! Parsed DNS plan derived from the Mihomo-compatible configuration (ADR 0062).
+
+use crate::config::{DnsConfig, DnsEnhancedMode, FakeIpFilterMode};
+use ipnet::IpNet;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DnsEgress {
+    Direct,
+    Rules,
+    Proxy(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DnsServer {
+    pub host: String,
+    pub port: u16,
+    pub tcp_only: bool,
+    pub egress: DnsEgress,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DnsPlan {
+    pub enabled: bool,
+    pub mode: DnsEnhancedMode,
+    pub nameserver: Vec<DnsServer>,
+    pub fallback: Vec<DnsServer>,
+    pub fallback_geoip: bool,
+    pub fallback_ipcidr: Vec<IpNet>,
+    pub fallback_domain: Vec<String>,
+    pub fallback_lazy_query: bool,
+    pub nameserver_policy: BTreeMap<String, Vec<DnsServer>>,
+    pub default_nameserver: Vec<SocketAddr>,
+    pub direct_nameserver: Vec<DnsServer>,
+    pub direct_follow_policy: bool,
+    pub fake_ip_range: String,
+    pub fake_ip_ttl: u32,
+    pub fake_ip_filter: Vec<String>,
+    pub fake_ip_filter_mode: FakeIpFilterMode,
+    pub fake_ip_disable_mapping: bool,
+    pub geoip_table: Vec<IpNet>,
+    pub(crate) server_addr_cache: Arc<Mutex<HashMap<(String, u16), SocketAddr>>>,
+}
+
+impl DnsPlan {
+    pub(crate) fn from_config(dns: &DnsConfig, geoip: &BTreeMap<String, Vec<String>>) -> Self {
+        let geoip_code = dns.fallback_filter.geoip_code.trim().to_ascii_lowercase();
+        let geoip_table: Vec<IpNet> = geoip
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&geoip_code))
+            .map(|(_, cidrs)| cidrs)
+            .map(|cidrs| {
+                cidrs
+                    .iter()
+                    .filter_map(|raw| raw.trim().parse::<IpNet>().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback_geoip = dns.fallback_filter.geoip;
+        if dns.fallback_filter.geoip && geoip_table.is_empty() {
+            let message =
+                format!("dns.fallback-filter.geoip table {geoip_code} missing; using fallback");
+            crate::client_log::warn_throttled(
+                "dns-fallback-geoip-table-missing",
+                std::time::Duration::from_secs(60),
+                message,
+            );
+        }
+        Self {
+            enabled: dns.enable,
+            mode: dns.enhanced_mode,
+            nameserver: parse_servers_with_respect(&dns.nameserver, dns.respect_rules),
+            fallback: parse_servers_with_respect(&dns.fallback, dns.respect_rules),
+            fallback_geoip,
+            fallback_ipcidr: dns
+                .fallback_filter
+                .ipcidr
+                .iter()
+                .filter_map(|raw| raw.trim().parse::<IpNet>().ok())
+                .collect(),
+            fallback_domain: dns.fallback_filter.domain.clone(),
+            fallback_lazy_query: dns.fallback_lazy_query,
+            nameserver_policy: parse_policy(&dns.nameserver_policy, dns.respect_rules),
+            default_nameserver: dns
+                .default_nameserver
+                .iter()
+                .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+                .collect(),
+            direct_nameserver: parse_servers(&dns.direct_nameserver),
+            direct_follow_policy: dns.direct_nameserver_follow_policy,
+            fake_ip_range: dns.fake_ip_range.clone(),
+            fake_ip_ttl: dns.fake_ip_ttl.max(1),
+            fake_ip_filter: dns.fake_ip_filter.clone(),
+            fake_ip_filter_mode: dns.fake_ip_filter_mode,
+            fake_ip_disable_mapping: dns.fake_ip_disable_mapping,
+            geoip_table,
+            server_addr_cache: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub(crate) fn policy_for(&self, domain: &str) -> Option<&Vec<DnsServer>> {
+        self.nameserver_policy
+            .iter()
+            .find(|(pattern, _)| domain_matches(pattern, domain))
+            .map(|(_, servers)| servers)
+    }
+
+    pub(crate) fn domain_fallback(&self, domain: &str) -> bool {
+        self.fallback_domain
+            .iter()
+            .any(|pattern| domain_matches(pattern, domain))
+    }
+
+    pub(crate) fn is_polluted(&self, ip: IpAddr) -> bool {
+        (self.fallback_geoip
+            && !self.geoip_table.iter().any(|net| net.contains(&ip))
+            && !is_geoip_exempt(ip))
+            || self.fallback_ipcidr.iter().any(|net| net.contains(&ip))
+    }
+
+    pub(crate) fn should_use_fake(&self, domain: &str) -> bool {
+        if self.mode != DnsEnhancedMode::FakeIp {
+            return false;
+        }
+        match self.fake_ip_filter_mode {
+            FakeIpFilterMode::Blacklist => !self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| domain_matches(pattern, domain)),
+            FakeIpFilterMode::Whitelist => self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| domain_matches(pattern, domain)),
+            FakeIpFilterMode::Rule => !self
+                .fake_ip_filter
+                .iter()
+                .any(|pattern| rule_domain_matches(pattern, domain)),
+        }
+    }
+}
+
+fn rule_domain_matches(rule: &str, domain: &str) -> bool {
+    let rule = rule.trim();
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some((kind, value)) = rule.split_once(',') {
+        let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
+        return match kind.trim().to_ascii_uppercase().as_str() {
+            "DOMAIN" => domain == value,
+            "DOMAIN-SUFFIX" => domain == value || domain.ends_with(&format!(".{value}")),
+            "DOMAIN-KEYWORD" => !value.is_empty() && domain.contains(&value),
+            "DOMAIN-WILDCARD" => wildcard_matches(&value, &domain),
+            _ => false,
+        };
+    }
+    domain_matches(rule, &domain)
+}
+
+fn is_special_v4(v4: Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+}
+
+fn is_special_v6(v6: Ipv6Addr) -> bool {
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+        || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+}
+
+fn is_geoip_exempt(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_special_v4(v4),
+        IpAddr::V6(v6) => is_special_v6(v6),
+    }
+}
+
+/// True only for globally routable unicast addresses; mapping private, loopback,
+/// link-local, multicast or unspecified answers would let a LAN peer poison `preHandle`.
+pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !is_special_v4(v4)
+                && !v4.is_broadcast()
+                && !matches!(v4.octets(), [100, 64..=127, _, _])
+        }
+        IpAddr::V6(v6) => !is_special_v6(v6),
+    }
+}
+
+pub(crate) fn domain_matches(pattern: &str, domain: &str) -> bool {
+    let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if pattern.is_empty() || domain.is_empty() {
+        return false;
+    }
+    if pattern.starts_with("rule-set:") {
+        return false;
+    }
+    if let Some(rest) = pattern.strip_prefix("+.") {
+        return domain == rest || domain.ends_with(&format!(".{rest}"));
+    }
+    if let Some(rest) = pattern.strip_prefix('.') {
+        return domain.ends_with(&format!(".{rest}"));
+    }
+    if let Some(rest) = pattern.strip_prefix("*.") {
+        return domain.ends_with(&format!(".{rest}"));
+    }
+    if pattern.contains('*') {
+        return wildcard_matches(&pattern, &domain);
+    }
+    domain == pattern
+}
+
+fn wildcard_matches(pattern: &str, value: &str) -> bool {
+    let parts: Vec<&str> = pattern.split('*').collect();
+    if parts.len() == 1 {
+        return pattern == value;
+    }
+    let mut rest = value;
+    if let Some(first) = parts.first().filter(|part| !part.is_empty()) {
+        let Some(stripped) = rest.strip_prefix(first) else {
+            return false;
+        };
+        rest = stripped;
+    }
+    for part in &parts[1..parts.len().saturating_sub(1)] {
+        if part.is_empty() {
+            continue;
+        }
+        let Some(index) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[index + part.len()..];
+    }
+    if let Some(last) = parts.last().filter(|part| !part.is_empty()) {
+        return rest.ends_with(last);
+    }
+    true
+}
+
+fn parse_policy(
+    map: &BTreeMap<String, Vec<String>>,
+    respect_rules: bool,
+) -> BTreeMap<String, Vec<DnsServer>> {
+    map.iter()
+        .map(|(key, values)| {
+            (
+                key.clone(),
+                parse_servers_with_respect(values, respect_rules),
+            )
+        })
+        .collect()
+}
+
+pub(crate) fn parse_servers(entries: &[String]) -> Vec<DnsServer> {
+    entries.iter().filter_map(|raw| parse_server(raw)).collect()
+}
+
+fn parse_servers_with_respect(entries: &[String], respect_rules: bool) -> Vec<DnsServer> {
+    entries
+        .iter()
+        .filter_map(|raw| {
+            let mut server = parse_server(raw)?;
+            if respect_rules && server.egress == DnsEgress::Direct && !raw.contains("#DIRECT") {
+                server.egress = DnsEgress::Rules;
+                server.tcp_only = true;
+            }
+            Some(server)
+        })
+        .collect()
+}
+
+pub(crate) fn parse_server(raw: &str) -> Option<DnsServer> {
+    let parsed = crate::config::parse_dns_server("dns", raw).ok()?;
+    let egress = match parsed.fragment.as_deref() {
+        None | Some("DIRECT") => DnsEgress::Direct,
+        Some("RULES") => DnsEgress::Rules,
+        Some(name) => DnsEgress::Proxy(name.to_owned()),
+    };
+    Some(DnsServer {
+        host: parsed.host,
+        port: parsed.port,
+        tcp_only: parsed.tcp_only,
+        egress,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_egress_and_policy_patterns() {
+        let server = parse_server("tcp://1.1.1.1:53#Proxy").expect("server");
+        assert!(server.tcp_only);
+        assert_eq!(server.egress, DnsEgress::Proxy("Proxy".into()));
+        let udp = parse_server("223.5.5.5:53").expect("udp");
+        assert!(!udp.tcp_only);
+        assert_eq!(udp.egress, DnsEgress::Direct);
+        assert!(domain_matches("+.example.com", "a.example.com"));
+        assert!(domain_matches("*.example.com", "a.example.com"));
+        assert!(domain_matches("example.com", "example.com"));
+    }
+
+    #[test]
+    fn shared_parser_rejects_unsupported_and_proxy_udp_servers() {
+        assert!(parse_server("https://1.1.1.1:53").is_none());
+        assert!(parse_server("udp://1.1.1.1:53#Proxy").is_none());
+        assert!(parse_server("1.1.1.1:53#").is_none());
+        assert!(parse_server("tcp://1.1.1.1:53#Proxy").is_some_and(|server| server.tcp_only));
+    }
+}

@@ -5,6 +5,7 @@
 //! about its length still cannot grow the daemon's memory without bound.
 
 use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,12 @@ pub(crate) mod fetch_protected;
 pub struct FetchOptions {
     pub protector: Option<Arc<dyn SocketProtector>>,
     pub dns_upstream: Option<SocketAddr>,
+    /// `proxy-server-nameserver` used for proxy endpoint and control-plane lookups.
+    pub proxy_server_nameserver: Vec<String>,
+    /// `proxy-server-nameserver-policy` used to select a per-host resolver.
+    pub dns_policy: BTreeMap<String, Vec<String>>,
+    /// Bootstrap resolvers for hostname entries inside `dns_policy`.
+    pub default_nameserver: Vec<String>,
     /// Skips built-in external rule-provider/GeoIP downloads during offline projection tests.
     pub skip_builtin_external_fetch: bool,
 }
@@ -156,6 +163,9 @@ async fn fetch_bytes(
                     max_bytes,
                     protector,
                     options.dns_upstream,
+                    &options.proxy_server_nameserver,
+                    &options.dns_policy,
+                    &options.default_nameserver,
                     allow_internal_initial && hops == 0,
                 ),
             )

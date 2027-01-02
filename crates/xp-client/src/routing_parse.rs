@@ -121,6 +121,9 @@ pub(super) fn parse_rule(
             CompiledRule {
                 matcher: Matcher::Match,
                 target,
+                source: String::new(),
+                line: 0,
+                raw: String::new(),
             },
             normalized,
         ));
@@ -137,7 +140,16 @@ pub(super) fn parse_rule(
         parse_matcher(&kind, fields[1], &fields[3..], context, strict_target)?
     };
     let (target, normalized) = parse_target(fields[2], strict_target, groups)?;
-    Ok((CompiledRule { matcher, target }, normalized))
+    Ok((
+        CompiledRule {
+            matcher,
+            target,
+            source: String::new(),
+            line: 0,
+            raw: String::new(),
+        },
+        normalized,
+    ))
 }
 
 pub(super) fn parse_matcher(

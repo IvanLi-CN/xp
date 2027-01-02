@@ -1,4 +1,6 @@
 use super::*;
+use smoltcp::wire::IpProtocol;
+use std::collections::VecDeque;
 
 #[test]
 fn ring_wraps_without_losing_bytes() {

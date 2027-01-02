@@ -319,9 +319,10 @@ _Avoid_: Any URL, proxied resource
 ### Client Routing
 
 **Routing Mode**:
-The client's selected policy for non-DNS flows: `global` sends every flow through the selected
-member of the `GLOBAL` Policy Group, `rule` evaluates the ordered rule list, and `direct` sends
-every flow over the WAN.
+The client's selected policy for client flows: `global` sends every flow through the selected member
+of the `GLOBAL` Policy Group, `rule` evaluates the ordered rule list, and `direct` sends every flow
+over the WAN. DNS upstream traffic is direct by default and follows rules only when `respect-rules`
+or `#RULES` selects its egress.
 _Avoid_: Proxy mode, bypass mode, transparent flag
 
 **Routing Rule**:
@@ -354,12 +355,53 @@ The routing rules carried by the current Mihomo profile or feed, kept separate f
 local rules and replaced only by a successful refresh or an explicit Mihomo import.
 _Avoid_: Remote policy, provider rules, inherited rules
 
-**Domain Association**:
-A bounded record that a destination IP was returned for a domain by the client's local DNS
-resolver, valid for the answer's lifetime; a TTL 0 answer is recorded with the bounded minimum
-TTL so one connection can still match. It lets domain rules match a connection without SNI
-sniffing and does not claim the hostname of literal-IP or externally resolved traffic.
-_Avoid_: Fake IP, sniffed host, reverse DNS
+**DNS Enhanced Mode**:
+How the client's local resolver answers queries and recovers a domain for inbound connections:
+`normal` resolves and caches answers without recording IP-to-domain mappings or recovering domains,
+`redir-host` records a bounded IP-to-domain mapping, and `fake-ip` returns a synthetic address that
+maps back to the requested domain.
+_Avoid_: DNS mode switch, fake DNS toggle
+
+**Redir-Host Mapping**:
+A bounded IP-to-domain association built from global-unicast A/AAAA answers returned by the client's
+local resolver; its lifetime is bounded by a fixed 10-minute grace window and LRU eviction, not by
+the DNS answer TTL, and it records the most recent domain for an address.
+_Avoid_: Domain Association, reverse DNS, host cache
+
+**Fake-IP**:
+A synthetic address from the configured pool assigned to one hostname so an inbound connection to
+that address recovers the hostname before rule matching; the host-to-address mapping is independent
+of DNS TTL and bounded by LRU eviction.
+_Avoid_: Synthetic DNS, virtual address, TUN address
+
+**Sniffer**:
+Bounded inspection of the initial TCP payload (TLS ClientHello SNI, HTTP/1 Host or absolute URI,
+HTTP/2 authority) before rule matching to recover or override a hostname for TCP connections,
+including pure-IP targets and DNS-mapped connections permitted by `force-dns-mapping`.
+_Avoid_: Deep packet inspection, DNS snooping, protocol probe
+
+**Rule Host**:
+The hostname a domain rule matches against: the sniffed host when sniffing produced one, otherwise
+the recovered or protocol-supplied host.
+_Avoid_: Sniffed domain, connection host
+
+**Default Resolver**:
+The resolver role that applies `nameserver`, `fallback`, `fallback-filter`, and `nameserver-policy`
+for rule GEOIP resolution, fake-ip real resolution, and direct dialing when no dedicated direct
+resolver is configured.
+_Avoid_: Main DNS, tunnel DNS
+
+**Direct Resolver**:
+The resolver role used for DIRECT outbound dialing and DIRECT health probes: `direct-nameserver`
+when configured (with `direct-nameserver-follow-policy` deciding whether `nameserver-policy` still
+applies), otherwise the Default Resolver.
+_Avoid_: Bootstrap DNS, fallback DNS
+
+**Proxy Server Resolver**:
+The resolver role used for proxy endpoint hostnames, control-plane fetches, and VLAN bootstrap:
+`proxy-server-nameserver-policy` overrides matched domains, `proxy-server-nameserver` applies when
+configured, and otherwise the Default Resolver.
+_Avoid_: Bootstrap DNS, node DNS
 
 ### Client Resource Profiles
 

@@ -8,7 +8,8 @@ use crate::config::ensure_client_key;
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, SubscriptionConfig};
 use crate::daemon::{DaemonState, apply_endpoints};
 use crate::daemon_util::{
-    apply_imported_report, fetch_options_for_config, selected_endpoint_survives, usable_endpoints,
+    apply_imported_report, fetch_options_for_config, imports_profile_network,
+    selected_endpoint_survives, usable_endpoints,
 };
 use crate::store;
 use crate::subscription;
@@ -103,7 +104,7 @@ pub(crate) async fn install(
     // Provider and GeoIP resolution performs network I/O. Hold the config lock only while
     // reading the document and re-check the feed after the fetch; otherwise every admin write
     // waits behind a slow provider for up to the resolution deadline.
-    let (client_key, fetch_options) = {
+    let (client_key, fetch_options, import_profile_network) = {
         let _write = state.config.lock().await;
         let mut config = ClientConfig::load(&state.config_path)?;
         if expect_unchanged {
@@ -118,13 +119,15 @@ pub(crate) async fn install(
             store::save(&state.config_path, &config)?;
         }
         let options = fetch_options_for_config(&config);
-        (key, options)
+        let import_profile_network = imports_profile_network(&config);
+        (key, options, import_profile_network)
     };
     let report = subscription::import_text_resolved_with_options(
         body,
         &client_key,
         &state.pull_headers(),
         &fetch_options,
+        import_profile_network,
     )
     .await?;
     let _write = state.config.lock().await;
@@ -139,6 +142,7 @@ pub(crate) async fn install(
         .subscription
         .as_ref()
         .and_then(|feed| feed.interval_secs);
+    let import_profile_network = imports_profile_network(&config);
     // Switching to another feed replaces the exit set. A pin that belonged to the previous
     // feed must not make the new subscription fail; keep it only when the new set still
     // contains that endpoint.
@@ -153,6 +157,7 @@ pub(crate) async fn install(
         url: url.to_owned(),
         updated_at: updated_at.clone(),
         interval_secs,
+        import_profile_network,
     });
     // A projection is authoritative about the set: an empty answer and a vanished pin are
     // both its decisions, not failures.
@@ -418,7 +423,8 @@ mod tests {
             "schema_version": 1,
             "tun": {"name": "xp0", "mtu": 1420},
             "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
-            "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512}
+        "dns": {"upstream": "1.1.1.1:53", "cache_entries": 512},
+        "sniffer": {"enable": false}
         }))
         .expect("config")
     }
@@ -455,6 +461,8 @@ mod tests {
                 rule_providers,
                 geoip,
                 sub_rules,
+                dns: None,
+                sniffer: None,
             };
         apply_imported_report(&mut current, empty_report(None, None, None, None, None));
         assert_eq!(current.routing.mode, RoutingMode::Rule);
@@ -466,6 +474,12 @@ mod tests {
         assert!(current.routing.geoip.contains_key("cn"));
         assert!(current.routing.sub_rules.contains_key("direct"));
 
+        current.subscription = Some(crate::config::SubscriptionConfig {
+            url: "https://example.test/sub".into(),
+            updated_at: String::new(),
+            interval_secs: None,
+            import_profile_network: true,
+        });
         apply_imported_report(
             &mut current,
             empty_report(
@@ -523,6 +537,8 @@ mod tests {
             rule_providers,
             geoip: None,
             sub_rules: None,
+            dns: None,
+            sniffer: None,
         };
         current.routing.rule_providers = BTreeMap::from([
             ("a".to_owned(), make_provider("DOMAIN,old-a.example")),
@@ -559,6 +575,52 @@ mod tests {
         // An empty authoritative projection replaces and clears cached providers.
         apply_imported_report(&mut current, proj_report(Vec::new(), Some(BTreeMap::new())));
         assert!(current.routing.rule_providers.is_empty());
+    }
+
+    #[test]
+    fn profile_network_import_requires_opt_in() {
+        use crate::config::{DnsEnhancedMode, SubscriptionConfig};
+        let report = || crate::subscription::ImportReport {
+            endpoints: Vec::new(),
+            skipped: Vec::new(),
+            mode: None,
+            policy: None,
+            rules: None,
+            groups: None,
+            rule_providers: None,
+            geoip: None,
+            sub_rules: None,
+            dns: Some(crate::config::DnsConfig {
+                enhanced_mode: DnsEnhancedMode::FakeIp,
+                ..Default::default()
+            }),
+            sniffer: Some(crate::config::SnifferConfig {
+                enable: true,
+                ..Default::default()
+            }),
+        };
+        let mut current = config();
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::RedirHost);
+        let (_, skipped) = apply_imported_report(&mut current, report());
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::RedirHost);
+        assert!(!current.sniffer.enable);
+        assert!(
+            skipped
+                .iter()
+                .any(|item| item.contains("import_profile_network")),
+            "{skipped:?}"
+        );
+
+        current.subscription = Some(SubscriptionConfig {
+            url: "https://example.test/sub".into(),
+            updated_at: String::new(),
+            interval_secs: None,
+            import_profile_network: true,
+        });
+        let (_, skipped) = apply_imported_report(&mut current, report());
+        assert_eq!(current.dns.enhanced_mode, DnsEnhancedMode::FakeIp);
+        assert!(current.sniffer.enable);
+        assert!(skipped.is_empty(), "{skipped:?}");
     }
 
     #[test]

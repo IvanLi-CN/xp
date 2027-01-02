@@ -2,7 +2,9 @@
 
 ## 状态
 
-Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
+Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。DNS 字段、校验与
+`dns` 变更需要重启的条款由 [ADR 0062](0062-client-mihomo-dns-and-sniffing.md) 部分取代；
+其余配置模型与控制协议继续有效。
 
 ## 背景
 
@@ -73,10 +75,11 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
   （`default-src 'none'`、`connect-src 'self'`），订阅来源的字符串进入 DOM 前一律转义。
   页面明示 v1 只代理 TCP。
 - **`PUT /api/config` 的诚实回报**：先校验文档，拒绝仍带 `***` 脱敏标记的请求
-  （`<path> still holds the *** placeholder`）；`tun`、`limits`、`dns`、`wan_iface` 变更时
-  返回 `restart_required` 列出这些字段，因为 core 只在启动时读一次。
+  （`<path> still holds the *** placeholder`）；`tun`、`limits`、`wan_iface` 变更时
+  返回 `restart_required` 列出这些字段；`dns` 与 `sniffer` 按 ADR 0062 随
+  `Prepare`/`Activate` 热切换。
 - **已知偏差**：core 启动时仍读一次 `config.json` 建立初始池，启动后的变更才完全走控制协议；
-  `tun`、`limits`、`dns`、`wan_iface` 的变更需要重启进程才对 core 生效。
+  `tun`、`limits`、`wan_iface` 的变更需要重启进程才对 core 生效。
 
 ## 校验边界
 
@@ -89,8 +92,7 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
 | `tun.mtu`                | 576..=9000                                                          |
 | `limits.max_connections` | 1..=10000                                                           |
 | `limits.tcp_buffer_kib`  | 4..=1024                                                            |
-| `dns.cache_entries`      | 16..=65536                                                          |
-| `dns.upstream`           | 解析为 `SocketAddr`（IP:port），端口非零，且不是回环地址            |
+| `dns`、`sniffer`         | 字段、校验与热重载语义见 ADR 0062                                   |
 | `selected`               | 非空时必须解析到某个端点，不得静默回退                              |
 
 ## 形状
@@ -103,7 +105,12 @@ Accepted（2026-12-13）。约束 S1 的 `--role core` 与 S3 的 daemon。
   "wan_iface": "wan",
   "tun": { "name": "xp0", "mtu": 1420 },
   "limits": { "max_connections": 256, "tcp_buffer_kib": 8 },
-  "dns": { "upstream": "1.1.1.1:53", "cache_entries": 512 },
+  "dns": {
+    "enhanced-mode": "redir-host",
+    "nameserver": ["223.5.5.5:53"],
+    "fallback": ["1.1.1.1:53"],
+    "cache-max-size": 512
+  },
   "endpoints": [
     {
       "id": "edge",
@@ -223,5 +230,5 @@ pub struct StatusReply {
 - `status` 响应与日志中不出现任何凭据字段（用 grep 断言）。
 - 保存失败时暂存文件被删除，正式文件保持旧内容，不出现半份文档。
 - daemon 退出（含被 `KILL`）时 core 随之退出，不留下孤儿；procd 重建整对进程。
-- `PUT /api/config` 收到带 `***` 的文档时返回 400 且不落盘；`tun`、`limits`、`dns`、
-  `wan_iface` 变化时返回 `restart_required`。
+- `PUT /api/config` 收到带 `***` 的文档时返回 400 且不落盘；`tun`、`limits`、`wan_iface` 变化时
+  返回 `restart_required`；`dns`/`sniffer` 变化随控制协议热切换。

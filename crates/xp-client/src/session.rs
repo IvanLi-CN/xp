@@ -1,12 +1,12 @@
 //! Stateful in-process session manager shared by desktop and mobile shells (ADR 0056).
 
 use crate::config::{
-    ClientConfig, ClientIngressConfig, ClientIngressMode, DnsConfig, LimitsConfig,
-    SubscriptionConfig, TunConfig, ensure_client_key,
+    ClientConfig, ClientIngressConfig, ClientIngressMode, DiagnosticsConfig, DnsConfig,
+    DnsEnhancedMode, LimitsConfig, SnifferConfig, SubscriptionConfig, TunConfig, ensure_client_key,
 };
 use crate::daemon_util::{
-    apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
-    remap_endpoint_references, usable_endpoints,
+    apply_imported_report, imports_profile_network, prune_empty_groups,
+    prune_invalid_group_selections, remap_endpoint_references, usable_endpoints,
 };
 use crate::local_proxy::{
     SharedVlanDialer, VlanDialerSlot, VlanPriorityCidrs, empty_vlan_dialer_slot,
@@ -76,6 +76,11 @@ impl ClientSession {
         ));
         vlan_manager.set_peer_seed(vlan_peer_seed);
         vlan_manager.set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), true);
+        vlan_manager.set_proxy_server_nameserver(config.dns.proxy_server_nameserver.clone());
+        vlan_manager.set_proxy_dns_policy(
+            config.dns.proxy_server_nameserver_policy.clone(),
+            config.dns.default_nameserver.clone(),
+        );
         if let Some(vlans) = config
             .projection
             .as_ref()
@@ -247,6 +252,12 @@ impl ClientSession {
             .unwrap_or(&[]);
         self.vlan_manager
             .set_bootstrap_dns(self.config.dns.effective_bootstrap_addr().ok(), true);
+        self.vlan_manager
+            .set_proxy_server_nameserver(self.config.dns.proxy_server_nameserver.clone());
+        self.vlan_manager.set_proxy_dns_policy(
+            self.config.dns.proxy_server_nameserver_policy.clone(),
+            self.config.dns.default_nameserver.clone(),
+        );
         self.vlan_manager.update_topology(
             vlans,
             &self.config.endpoints,
@@ -652,6 +663,9 @@ impl ClientSession {
             .unwrap_or_else(|| crate::fetch::FetchOptions {
                 protector: self.protector.clone(),
                 dns_upstream: candidate.dns.effective_bootstrap_addr().ok(),
+                proxy_server_nameserver: candidate.dns.proxy_server_nameserver.clone(),
+                dns_policy: candidate.dns.proxy_server_nameserver_policy.clone(),
+                default_nameserver: candidate.dns.default_nameserver.clone(),
                 skip_builtin_external_fetch: false,
             });
         fetch_options.skip_builtin_external_fetch = skip_builtin_external_fetch;
@@ -666,11 +680,13 @@ impl ClientSession {
                 (None, trimmed.to_owned())
             };
 
+        let import_profile_network = imports_profile_network(&candidate);
         let report = subscription::import_text_resolved_with_options(
             &body,
             &client_key,
             &headers,
             &fetch_options,
+            import_profile_network,
         )
         .await?;
         let authoritative = report.policy.is_some();
@@ -713,10 +729,12 @@ impl ClientSession {
                 .subscription
                 .as_ref()
                 .and_then(|s| s.interval_secs);
+            let import_profile_network = imports_profile_network(&candidate);
             candidate.subscription = Some(SubscriptionConfig {
                 url,
                 updated_at: crate::refresh::now_stamp(),
                 interval_secs,
+                import_profile_network,
             });
         }
 
@@ -823,13 +841,26 @@ fn default_terminal_config(profile: ResourceProfile) -> ClientConfig {
         },
         limits,
         dns: DnsConfig {
-            upstream: "1.1.1.1:53".to_owned(),
-            bootstrap_upstream: Some("223.5.5.5:53".to_owned()),
-            cache_entries: match profile {
+            enhanced_mode: DnsEnhancedMode::FakeIp,
+            nameserver: vec!["223.5.5.5:53".to_owned()],
+            fallback: vec!["1.1.1.1:53".to_owned()],
+            proxy_server_nameserver: vec!["223.5.5.5:53".to_owned()],
+            direct_nameserver: vec!["223.5.5.5:53".to_owned()],
+            fallback_filter: crate::config::FallbackFilter {
+                geoip: true,
+                ..Default::default()
+            },
+            cache_max_size: match profile {
                 ResourceProfile::Soft => 4096,
                 ResourceProfile::Hard => 512,
             },
+            ..DnsConfig::default()
         },
+        sniffer: SnifferConfig {
+            enable: true,
+            ..SnifferConfig::default()
+        },
+        diagnostics: DiagnosticsConfig::default(),
         server: None,
         endpoints: Vec::new(),
         selected: String::new(),

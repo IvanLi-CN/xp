@@ -275,10 +275,62 @@ pub(crate) async fn resolve_address_protected(
     address: &str,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    let upstream = config.dns.effective_bootstrap_addr()?;
+    let upstream =
+        fallback_bootstrap_addr(config).context("no usable DNS bootstrap address configured")?;
     let allow_system =
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
-    resolve_address_with_upstream(address, upstream, protector, allow_system).await
+    resolve_proxy_address_protected(config, address, upstream, protector, allow_system).await
+}
+
+async fn proxy_server_upstream_for_host(
+    config: &ClientConfig,
+    host: &str,
+    fallback: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+) -> Result<SocketAddr> {
+    if let Some(address) = crate::dns_upstream::resolve_policy_or_entries(
+        &config.dns.proxy_server_nameserver_policy,
+        host,
+        &config.dns.proxy_server_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
+    {
+        return Ok(address);
+    }
+    Ok(fallback)
+}
+
+fn default_nameserver_addr(config: &ClientConfig) -> Option<SocketAddr> {
+    config
+        .dns
+        .default_nameserver
+        .iter()
+        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+}
+
+fn fallback_bootstrap_addr(config: &ClientConfig) -> Option<SocketAddr> {
+    config
+        .dns
+        .effective_bootstrap_addr()
+        .ok()
+        .or_else(|| default_nameserver_addr(config))
+}
+
+async fn resolve_proxy_address_protected(
+    config: &ClientConfig,
+    address: &str,
+    fallback: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+    allow_system_fallback: bool,
+) -> Result<SocketAddr> {
+    if let Ok(addr) = address.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    let (host, _) = split_host_port(address)?;
+    let upstream = proxy_server_upstream_for_host(config, &host, fallback, protector).await?;
+    resolve_address_with_upstream(address, upstream, protector, allow_system_fallback).await
 }
 
 pub(crate) async fn resolve_address_with_upstream(
@@ -448,6 +500,48 @@ fn expand_dialer_dependencies(
     }
 }
 
+async fn resolve_bootstrap_addr(
+    config: &ClientConfig,
+    protector: Option<&dyn SocketProtector>,
+) -> Result<SocketAddr> {
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.proxy_server_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
+    {
+        return Ok(address);
+    }
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
+    {
+        return Ok(address);
+    }
+    fallback_bootstrap_addr(config).context("no usable DNS bootstrap address configured")
+}
+
+async fn direct_dns_upstream(
+    config: &ClientConfig,
+    fallback: SocketAddr,
+    protector: Option<&dyn SocketProtector>,
+) -> Result<SocketAddr> {
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.direct_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
+    {
+        return Ok(address);
+    }
+    Ok(fallback)
+}
+
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
 pub async fn build_routing_snapshot_with_protector(
     config: &ClientConfig,
@@ -456,7 +550,9 @@ pub async fn build_routing_snapshot_with_protector(
     explicit_protector: Option<Arc<dyn SocketProtector>>,
 ) -> Result<RoutingSnapshot> {
     let protector = config_protector(config, explicit_protector.as_ref())?;
-    let dns_upstream = config.dns.effective_bootstrap_addr()?;
+    let dns_upstream = resolve_bootstrap_addr(config, protector.as_deref()).await?;
+    let direct_dns_upstream =
+        direct_dns_upstream(config, dns_upstream, protector.as_deref()).await?;
     let endpoint_fingerprints = config.endpoint_fingerprints();
     let mut compiled = config.compile_routing_with(profile.max_rules())?;
     compiled
@@ -514,11 +610,14 @@ pub async fn build_routing_snapshot_with_protector(
                 }
             }
             let mut join_set = tokio::task::JoinSet::new();
+            let resolver_config = Arc::new(config.clone());
             for host in to_resolve {
                 let prot = protector.clone();
+                let cfg = Arc::clone(&resolver_config);
                 join_set.spawn(async move {
                     let probe_addr = format!("{host}:443");
-                    let res = resolve_address_with_upstream(
+                    let res = resolve_proxy_address_protected(
+                        &cfg,
                         &probe_addr,
                         dns_upstream,
                         prot.as_deref(),
@@ -583,7 +682,7 @@ pub async fn build_routing_snapshot_with_protector(
                         target: dp_target,
                         registry: Arc::clone(&dialer_registry),
                         protector: protector.clone(),
-                        dns_upstream,
+                        dns_upstream: direct_dns_upstream,
                         allow_system_dns: allow_system,
                     };
                     (
@@ -723,6 +822,7 @@ pub async fn build_routing_snapshot_with_protector(
         wan_iface: config.wan_iface.clone(),
         protector,
         dns_upstream,
+        direct_dns_upstream,
         endpoint_key: None,
         endpoint_fingerprints,
         endpoint_labels: crate::daemon_util::endpoint_labels(config),

@@ -21,7 +21,14 @@ struct LogSink {
     max_bytes: u64,
     max_backups: usize,
     size: u64,
-    file: File,
+    file: Option<File>,
+    identity: Option<FileIdentity>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    dev: u64,
+    ino: u64,
 }
 
 struct ThrottleEntry {
@@ -71,6 +78,14 @@ static THROTTLER: OnceLock<Mutex<ThrottleTracker>> = OnceLock::new();
 
 fn sink_cell() -> &'static Mutex<Option<LogSink>> {
     LOGGER.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the process-wide sink after a test that installed one.
+#[cfg(test)]
+pub(crate) fn clear_log_file_for_tests() {
+    if let Some(cell) = LOGGER.get() {
+        *cell.lock().expect("client_log lock") = None;
+    }
 }
 
 fn throttle_cell() -> &'static Mutex<ThrottleTracker> {
@@ -171,12 +186,14 @@ impl LogSink {
         prune_stale_backups(&path, max_backups);
         let file = open_append(&path)?;
         let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+        let identity = path_identity(&path);
         Ok(Self {
             path,
             max_bytes: max_bytes.max(1024),
             max_backups,
             size,
-            file,
+            file: Some(file),
+            identity,
         })
     }
 
@@ -188,7 +205,8 @@ impl LogSink {
 
     fn rotate(&mut self) -> io::Result<()> {
         if self.max_backups == 0 {
-            self.file = open_truncate(&self.path)?;
+            self.file = Some(open_truncate(&self.path)?);
+            self.identity = path_identity(&self.path);
             self.size = 0;
             return Ok(());
         }
@@ -213,22 +231,68 @@ impl LogSink {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&first, fs::Permissions::from_mode(0o600));
         }
-        self.file = open_append(&self.path)?;
+        // The old handle is unlinked after a successful rename; drop it before reopening so
+        // a failed reopen can never write through the unlinked file.
+        self.file = None;
+        self.identity = None;
+        let file = open_append(&self.path)?;
+        self.identity = path_identity(&self.path);
+        self.file = Some(file);
         self.size = 0;
         Ok(())
     }
 
+    fn reopen(&mut self) -> io::Result<()> {
+        ensure_parent_dir(&self.path)?;
+        let file = open_append(&self.path)?;
+        self.size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        self.identity = path_identity(&self.path);
+        self.file = Some(file);
+        Ok(())
+    }
+
+    fn ensure_open(&mut self) -> io::Result<()> {
+        let current = path_identity(&self.path);
+        let valid = self.file.is_some() && current.is_some() && current == self.identity;
+        if valid {
+            return Ok(());
+        }
+        self.reopen()
+    }
+
     fn write_line(&mut self, line: &str) -> io::Result<()> {
         let bytes = line.as_bytes();
+        self.ensure_open()?;
         if self.size >= self.max_bytes
             || (self.size > 0 && self.size.saturating_add(bytes.len() as u64) > self.max_bytes)
         {
-            let _ = self.rotate();
+            self.rotate()?;
         }
-        self.file.write_all(bytes)?;
-        let _ = self.file.flush();
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("log sink is not open"))?;
+        file.write_all(bytes)?;
+        let _ = file.flush();
         self.size = self.size.saturating_add(bytes.len() as u64);
         Ok(())
+    }
+}
+
+fn path_identity(path: &Path) -> Option<FileIdentity> {
+    let metadata = fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(FileIdentity {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = metadata;
+        Some(FileIdentity { dev: 0, ino: 0 })
     }
 }
 
@@ -465,6 +529,58 @@ mod tests {
             assert_eq!(bak_mode, 0o600);
             assert_eq!(dir_mode, 0o700);
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuilds_deleted_file_and_parent_directory() {
+        let dir = scratch_dir("rebuild");
+        let nested = dir.join("nested");
+        let path = nested.join("xp-client.log");
+        let mut sink = LogSink::open(path.clone(), 1024).expect("open sink");
+        sink.write_line("first\n").expect("first write");
+        fs::remove_file(&path).expect("unlink log");
+        sink.write_line("second\n").expect("write after unlink");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "second\n");
+        fs::remove_dir_all(&nested).expect("remove parent");
+        sink.write_line("third\n").expect("write after dir delete");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "third\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let dir_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+            assert_eq!(dir_mode, 0o700);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebuilds_after_external_replacement() {
+        let dir = scratch_dir("replace");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("xp-client.log");
+        let mut sink = LogSink::open(path.clone(), 1024).expect("open sink");
+        fs::remove_file(&path).expect("unlink");
+        fs::write(&path, "external\n").expect("replace");
+        sink.write_line("appended\n").expect("write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external\nappended\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_rename_failure_does_not_write_unlinked_handle() {
+        let dir = scratch_dir("rotate-fail");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("xp-client.log");
+        let mut sink = LogSink::open_with_backups(path.clone(), 1024, 1).expect("open sink");
+        let first = format!("{}\n", "a".repeat(600));
+        sink.write_line(&first).expect("first write");
+        fs::create_dir(sink.backup_path(1)).expect("block backup path");
+        let second = format!("{}\n", "b".repeat(600));
+        assert!(sink.write_line(&second).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), first);
         let _ = fs::remove_dir_all(&dir);
     }
 

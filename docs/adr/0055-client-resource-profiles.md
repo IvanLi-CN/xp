@@ -13,7 +13,7 @@ Accepted（2026-12-21）。约束 `xp-client` 的启动参数、配置上限、�
 - **硬路由**：128–255 MiB 内存，CPU 较弱、flash 较小；默认客户端配置已接近它的安全预算。
 
 如果所有设备共用软路由的上限，一份过大的 `max_connections` / `tcp_buffer_kib` /
-`dns.cache_entries` / 规则订阅就可能在硬路由上耗尽内存。反过来，把默认值压到硬路由级别又限制
+`dns.cache-max-size` / 规则订阅就可能在硬路由上耗尽内存。反过来，把默认值压到硬路由级别又限制
 软路由的能力。需要一种**启动时确定、两类设备都显式可见**的资源档位，而不是在运行时按负载猜测。
 
 ## 决定
@@ -35,28 +35,31 @@ Accepted（2026-12-21）。约束 `xp-client` 的启动参数、配置上限、�
    | ----------------------------- | -------------- | -------------- |
    | `limits.max_connections` 上限 | 10000          | 256            |
    | `limits.tcp_buffer_kib` 上限  | 1024           | 16             |
-   | `dns.cache_entries` 上限      | 65536          | 512            |
+   | `dns.cache-max-size` 上限     | 65536          | 512            |
    | 编译规则上限                  | 4096           | 1024           |
-   | Domain Association 上限       | 4096           | 1024           |
+   | Redir-Host Mapping 上限       | 4096           | 1024           |
+   | Fake-IP 池上限（每方向）      | 1000           | 512            |
+   | 嗅探失败缓存                  | 128            | 128            |
+   | 嗅探缓冲（每连接）            | 64 KiB         | 16 KiB         |
    | DNS 在途请求                  | 64             | 16             |
    | 管理 API 并发连接             | 64             | 16             |
    | tokio worker 线程（每进程）   | 默认（CPU 数） | 1              |
 
 5. **生效位置**：daemon 的 `/api/status` 返回解析后的 `profile`；core 的 `Prepare` 用同一档位校验
-   快照；DNS 应答缓存容量来自配置（受档位上限约束），Domain Association、DNS 在途请求、管理 API
-   并发连接与编译规则上限由档位决定；`hard` 档每个进程一个 tokio worker。本地规则超过档位上限
+   快照；DNS 应答缓存容量来自配置（受档位上限约束），Redir-Host Mapping、Fake-IP 池、嗅探失败缓存与缓冲、
+   DNS 在途请求、管理 API 并发连接与编译规则上限由档位决定；`hard` 档每个进程一个 tokio worker。本地规则超过档位上限
    报错；订阅规则超过上限时沿用宽松语义，在达到上限后停止编译并产生诊断。
 6. **偏好规范**：
    - **硬路由**（128–255 MiB，auto 会选 hard）：保持随包 `config.json` 的 256 连接 / 8 KiB 缓冲 /
      512 DNS 缓存，不要调高；规则保持 ≤1024，避免导入超大规则订阅；管理面只绑定回环；不要为了
      “更快”强行使用 `--profile soft`。升级前保留配置与可用空间。
    - **软路由**（内存充裕，auto 会选 soft）：随包默认仍可直接使用；按实际链路与并发需要提高
-     `max_connections`、`tcp_buffer_kib`（高 RTT 链路可从 64 KiB 起评估）、`dns.cache_entries`
+     `max_connections`、`tcp_buffer_kib`（高 RTT 链路可从 64 KiB 起评估）、`dns.cache-max-size`
      （4096–16384 量级）和规则数（上限 4096）。磁盘不用于 DNS 缓存落盘，只用于升级暂存/备份等
      事务文件。
    - **两类都保持**：`profile` 是节点本地启动参数，不写入 `config.json`，不进入集群投影或 Raft；
      跨设备复制配置前确认目标档位上限；升级/回滚保持 `profile` 参数不变。
-7. **失败示例**：硬路由上配置 `dns.cache_entries=4096` 会在启动/保存时被拒绝，错误提示包含
+7. **失败示例**：硬路由上配置 `dns.cache-max-size=4096` 会在启动/保存时被拒绝，错误提示包含
    `hard profile ceiling of 512` 与 `lower it or use a profile with a higher ceiling`，而不是悄悄降到 512。这与
    仓库 fail-closed 的配置原则一致。
 

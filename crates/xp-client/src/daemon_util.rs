@@ -1,6 +1,8 @@
 //! Configuration redaction and restart-required helpers used by the daemon API.
 
-use crate::config::{ClientConfig, Endpoint, ProjectionState, TransportConfig, validate_server};
+use crate::config::{
+    ClientConfig, Endpoint, ProjectionState, TransportConfig, has_geoip_table, validate_server,
+};
 use crate::policy_groups::{GroupType, ProxyGroup};
 use crate::routing::{RoutingMode, RuleProvider, RuleProviderBehavior};
 #[cfg(target_os = "linux")]
@@ -85,11 +87,7 @@ pub(crate) fn restart_required(previous: &ClientConfig, next: &ClientConfig) -> 
     {
         fields.push("limits");
     }
-    if previous.dns.upstream != next.dns.upstream
-        || previous.dns.cache_entries != next.dns.cache_entries
-    {
-        fields.push("dns");
-    }
+
     if previous.wan_iface != next.wan_iface {
         fields.push("wan_iface");
     }
@@ -565,6 +563,14 @@ pub(crate) fn replace_subscription_rules(config: &mut ClientConfig, rules: Optio
     }
 }
 
+/// Whether profile DNS, sniffer and GeoIP data may be imported.
+pub(crate) fn imports_profile_network(config: &ClientConfig) -> bool {
+    config
+        .subscription
+        .as_ref()
+        .is_some_and(|subscription| subscription.import_profile_network)
+}
+
 /// Builds protected `FetchOptions` matching the node's `wan_iface` and bootstrap DNS.
 pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::FetchOptions {
     let protector = config.wan_iface.as_deref().and_then(|iface| {
@@ -575,6 +581,9 @@ pub(crate) fn fetch_options_for_config(config: &ClientConfig) -> crate::fetch::F
     crate::fetch::FetchOptions {
         protector,
         dns_upstream: config.dns.effective_bootstrap_addr().ok(),
+        proxy_server_nameserver: config.dns.proxy_server_nameserver.clone(),
+        dns_policy: config.dns.proxy_server_nameserver_policy.clone(),
+        default_nameserver: config.dns.default_nameserver.clone(),
         skip_builtin_external_fetch: false,
     }
 }
@@ -711,6 +720,18 @@ fn collect_local_matcher_deps(
 
 /// Applies an imported subscription or `/xp-client` projection report onto `config` with
 /// consistent mode preservation, blueprint cleanup on feed switches, and local-rule safety.
+fn repair_geoip_fallback(config: &mut ClientConfig, import_network: bool, notes: &mut Vec<String>) {
+    if import_network && config.dns.fallback_filter.geoip {
+        let code = config.dns.fallback_filter.geoip_code.trim();
+        if !has_geoip_table(&config.routing.geoip, code) && config.dns.fallback.is_empty() {
+            config.dns.fallback_filter.geoip = false;
+            notes.push(format!(
+                "dns.fallback-filter.geoip: disabled; routing.geoip table {code} is unavailable"
+            ));
+        }
+    }
+}
+
 pub(crate) fn apply_imported_report(
     config: &mut ClientConfig,
     report: crate::subscription::ImportReport,
@@ -722,7 +743,7 @@ pub(crate) fn apply_imported_report(
     let prev_geoip = config.routing.geoip.clone();
     let crate::subscription::ImportReport {
         endpoints,
-        skipped,
+        mut skipped,
         mode,
         policy,
         rules,
@@ -730,7 +751,22 @@ pub(crate) fn apply_imported_report(
         rule_providers,
         geoip,
         sub_rules,
+        dns,
+        sniffer,
     } = report;
+    let import_network = imports_profile_network(config);
+    if import_network {
+        if let Some(dns) = dns {
+            config.dns = dns;
+        }
+        if let Some(sniffer) = sniffer {
+            config.sniffer = sniffer;
+        }
+    } else if dns.is_some() || sniffer.is_some() {
+        skipped.push(
+            "profile dns/sniffer ignored: subscription.import_profile_network is disabled".into(),
+        );
+    }
     let is_projection = policy.is_some();
     config.projection = policy.map(|p| ProjectionState {
         generation: p.generation,
@@ -801,6 +837,7 @@ pub(crate) fn apply_imported_report(
             &prev_geoip,
             &usable,
         );
+        repair_geoip_fallback(config, import_network, &mut skipped);
         return (usable, [skipped, pre_dropped].concat());
     }
     if let Some(rules) = rules {
@@ -842,11 +879,17 @@ pub(crate) fn apply_imported_report(
     } else if was_projection {
         config.routing.rule_providers.clear();
     }
-    if let Some(geoip) = geoip {
-        config.routing.geoip = geoip;
-    } else if was_projection {
-        config.routing.geoip.clear();
+    if import_network {
+        if let Some(geoip) = geoip {
+            config.routing.geoip = geoip;
+        } else if was_projection {
+            config.routing.geoip.clear();
+        }
+    } else if geoip.is_some() {
+        skipped
+            .push("profile geoip ignored: subscription.import_profile_network is disabled".into());
     }
+    repair_geoip_fallback(config, import_network, &mut skipped);
     if let Some(sub_rules) = sub_rules {
         config.routing.sub_rules = sub_rules;
     } else if was_projection {

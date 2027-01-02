@@ -36,14 +36,17 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     config.validate_with(options.profile)?;
 
     let snapshot = build_routing_snapshot(&config, options.profile).await?;
+    let bootstrap_dns = snapshot.dns_upstream;
     let metrics = Arc::new(Metrics::new());
     let dispatcher = Arc::new(Dispatcher::new(snapshot));
-    let upstream = config.dns.upstream.parse().context("dns.upstream")?;
-    let resolver = Arc::new(Resolver::with_profile(
-        upstream,
-        config.dns.cache_entries,
+    let resolver = Arc::new(Resolver::with_config(
+        &config.dns,
+        &config.routing.geoip,
+        &config.sniffer,
+        &config.diagnostics,
         options.profile,
     ));
+    dispatcher.set_resolver(Arc::clone(&resolver));
     let vlan_manager = Arc::new(VlanManager::new(
         Arc::new(RealHubDialer),
         cfg!(target_os = "linux"),
@@ -60,7 +63,12 @@ pub async fn run(options: CoreOptions) -> Result<()> {
             .map(|p| Arc::new(p) as Arc<dyn xp_transport::SocketProtector>)
     });
     vlan_manager.notify_network_changed(protector);
-    vlan_manager.set_bootstrap_dns(config.dns.effective_bootstrap_addr().ok(), false);
+    vlan_manager.set_bootstrap_dns(Some(bootstrap_dns), false);
+    vlan_manager.set_proxy_server_nameserver(config.dns.proxy_server_nameserver.clone());
+    vlan_manager.set_proxy_dns_policy(
+        config.dns.proxy_server_nameserver_policy.clone(),
+        config.dns.default_nameserver.clone(),
+    );
     if let Some(vlans) = config
         .projection
         .as_ref()

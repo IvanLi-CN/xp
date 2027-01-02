@@ -4,6 +4,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::routing::{FlowContext, ResolvedTarget};
+use crate::sniff::{SniffReadOutcome, sniff_failure_key, sniff_stream_prefix};
 use crate::vlan::tcp_dial::VlanDirectDialer;
 use anyhow::{Context, Result, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -205,6 +206,7 @@ fn spawn_tokio_listener(
     vlan_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
 ) -> LocalProxyHandle {
+    dispatcher.set_resolver(Arc::clone(&resolver));
     let (stop_tx, mut stop_rx) = watch::channel(false);
     let task = tokio::spawn(async move {
         let mut handlers = tokio::task::JoinSet::new();
@@ -289,20 +291,6 @@ impl RequestTarget {
         match self {
             Self::Domain(domain, _) => domain.clone(),
             Self::Ip(ip, _) => ip.to_string(),
-        }
-    }
-
-    fn initial_dest(&self) -> Option<IpAddr> {
-        match self {
-            Self::Ip(ip, _) => Some(*ip),
-            Self::Domain(_, _) => None,
-        }
-    }
-
-    fn initial_domain(&self) -> Option<&str> {
-        match self {
-            Self::Domain(domain, _) => Some(domain.as_str()),
-            Self::Ip(_, _) => None,
         }
     }
 }
@@ -392,6 +380,24 @@ async fn handle_socks5(
         let _ = stream.write_all(&socks5_reply(0x08)).await;
         return Ok(());
     };
+    if should_sniff_target(&resolver, peer, &target) {
+        // The client waits for the SOCKS5 success reply before sending its TLS/HTTP prefix,
+        // so sniffing requires acknowledging the tunnel before the final route decision.
+        return sniff_and_relay(
+            stream,
+            &target,
+            peer,
+            "SOCKS5",
+            &socks5_reply(0x00),
+            &dispatcher,
+            &resolver,
+            &metrics,
+            &vlan_cidrs,
+            &vlan_dialer,
+            Vec::new(),
+        )
+        .await;
+    }
     let Some(mut upstream) = open_routed(
         &target,
         peer,
@@ -401,6 +407,7 @@ async fn handle_socks5(
         &metrics,
         &vlan_cidrs,
         &vlan_dialer,
+        None,
     )
     .await
     else {
@@ -485,6 +492,23 @@ async fn handle_http(
             return Ok(());
         };
         let target = RequestTarget::from_host_port(&host, port);
+        if should_sniff_target(&resolver, peer, &target) {
+            // CONNECT must complete before the client sends the prefix needed for sniffing.
+            return sniff_and_relay(
+                stream,
+                &target,
+                peer,
+                "HTTP",
+                b"HTTP/1.1 200 Connection Established\r\n\r\n",
+                &dispatcher,
+                &resolver,
+                &metrics,
+                &vlan_cidrs,
+                &vlan_dialer,
+                leftover,
+            )
+            .await;
+        }
         let Some(upstream) = open_routed(
             &target,
             peer,
@@ -494,6 +518,7 @@ async fn handle_http(
             &metrics,
             &vlan_cidrs,
             &vlan_dialer,
+            None,
         )
         .await
         else {
@@ -535,6 +560,7 @@ async fn handle_http(
         &metrics,
         &vlan_cidrs,
         &vlan_dialer,
+        None,
     )
     .await
     else {
@@ -658,6 +684,72 @@ async fn dial_vlan_bypass(
     }
 }
 
+fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTarget) -> bool {
+    let RequestTarget::Ip(ip, port) = target else {
+        return false;
+    };
+    if !resolver.should_sniff(Some(peer.ip()), Some(*ip), *port) {
+        return false;
+    }
+    let domain = resolver
+        .domain_for(*ip)
+        .or_else(|| resolver.fake_domain(*ip));
+    let key = sniff_failure_key(domain.as_deref(), Some(*ip), "");
+    !resolver.sniff_failure_skipped(&key)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sniff_and_relay(
+    mut stream: TcpStream,
+    target: &RequestTarget,
+    peer: SocketAddr,
+    inbound: &str,
+    ack: &[u8],
+    dispatcher: &Arc<Dispatcher>,
+    resolver: &Arc<Resolver>,
+    metrics: &Metrics,
+    vlan_cidrs: &VlanPriorityCidrs,
+    vlan_dialer: &VlanDialerSlot,
+    prefix: Vec<u8>,
+) -> io::Result<()> {
+    stream.write_all(ack).await?;
+    let dest_ip = match target {
+        RequestTarget::Ip(ip, _) => Some(*ip),
+        RequestTarget::Domain(_, _) => None,
+    };
+    let mapped_domain =
+        dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
+    let SniffReadOutcome::Ready(prefix, sniffed) = sniff_stream_prefix(
+        &mut stream,
+        resolver,
+        target.port(),
+        dest_ip,
+        mapped_domain.as_deref(),
+        "",
+        prefix,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let Some(upstream) = open_routed(
+        target,
+        peer,
+        inbound,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+        sniffed,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    relay_counted_with_prefix(stream, upstream, &prefix, metrics).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn open_routed(
     target: &RequestTarget,
@@ -668,6 +760,7 @@ async fn open_routed(
     metrics: &Metrics,
     vlan_cidrs: &VlanPriorityCidrs,
     vlan_dialer: &VlanDialerSlot,
+    sniffed: Option<(String, bool, Option<&'static str>)>,
 ) -> Option<xp_transport::Flow> {
     // Highest-priority zero-DNS bypass for literal IP targets matching mounted or
     // local-overlap-suspended Virtual LAN CIDRs. Explicitly skips `SocketProtector`.
@@ -678,10 +771,32 @@ async fn open_routed(
         }
     }
     let snapshot = dispatcher.snapshot();
+    let (domain, dest) = match target {
+        RequestTarget::Domain(domain, _) => (Some(domain.clone()), None),
+        RequestTarget::Ip(ip, _) => {
+            if resolver.is_fake_ip(*ip) {
+                match resolver.fake_domain(*ip) {
+                    Some(domain) => (Some(domain), None),
+                    None => match sniffed.as_ref() {
+                        Some((host, _, _)) => (Some(host.clone()), None),
+                        None => return None,
+                    },
+                }
+            } else {
+                (resolver.domain_for(*ip), Some(*ip))
+            }
+        }
+    };
+    let (sniff_host, override_dest, sniff_source) = match sniffed {
+        Some((host, override_dest, source)) => (Some(host), override_dest, source),
+        None => (None, false, None),
+    };
+    let context_dest = if override_dest { None } else { dest };
     let context = FlowContext {
-        dest: target.initial_dest(),
+        dest: context_dest,
         port: target.port(),
-        domain: target.initial_domain(),
+        domain: domain.as_deref(),
+        sniff_host: sniff_host.as_deref(),
         src: Some(peer.ip()),
         src_port: Some(peer.port()),
         network: "tcp",
@@ -705,7 +820,55 @@ async fn open_routed(
                 .await;
         }
     }
-    let dial_target = Target::new(target.host_string(), target.port());
+    let final_context = FlowContext {
+        dest: if override_dest {
+            resolved_dest
+        } else {
+            resolved_dest.or(dest)
+        },
+        port: target.port(),
+        domain: domain.as_deref(),
+        sniff_host: sniff_host.as_deref(),
+        src: Some(peer.ip()),
+        src_port: Some(peer.port()),
+        network: "tcp",
+        inbound,
+        process: None,
+    };
+    crate::dispatch::log_flow_decision(
+        inbound,
+        Some(peer.ip()),
+        &format!("{}:{}", target.host_string(), target.port()),
+        domain.as_deref(),
+        sniff_host.as_deref(),
+        sniff_source,
+        resolved_dest,
+        &snapshot,
+        &decision,
+        &final_context,
+        resolver,
+    );
+    let dial_host = if override_dest {
+        sniff_host
+            .clone()
+            .or_else(|| domain.clone())
+            .unwrap_or_else(|| target.host_string())
+    } else if decision.target == ResolvedTarget::Direct || dest.is_none() {
+        domain.clone().unwrap_or_else(|| target.host_string())
+    } else {
+        target.host_string()
+    };
+    let dial_target = Target::new(dial_host, target.port());
+    let fallback_ip = match decision.target {
+        ResolvedTarget::Direct => {
+            if override_dest {
+                resolved_dest
+            } else {
+                resolved_dest.or(dest)
+            }
+        }
+        _ => None,
+    };
     match &decision.target {
         ResolvedTarget::Reject => {
             metrics.rejected_flows.fetch_add(1, Ordering::Relaxed);
@@ -714,14 +877,19 @@ async fn open_routed(
         ResolvedTarget::Direct => {
             metrics.direct_flows.fetch_add(1, Ordering::Relaxed);
             match dispatcher
-                .connect_routed_flow(&snapshot, &dial_target, &decision, resolved_dest)
+                .connect_routed_flow(&snapshot, &dial_target, &decision, fallback_ip)
                 .await
             {
                 Ok(flow) => Some(flow),
                 Err(err) => {
                     let dest = format!("{}:{}", dial_target.host, dial_target.port);
                     crate::dispatch::log_flow_failure(
-                        inbound, &dest, None, &snapshot, &decision, &err,
+                        inbound,
+                        &dest,
+                        domain.as_deref(),
+                        &snapshot,
+                        &decision,
+                        &err,
                     );
                     None
                 }
@@ -738,7 +906,12 @@ async fn open_routed(
                 Err(err) => {
                     let dest = format!("{}:{}", dial_target.host, dial_target.port);
                     crate::dispatch::log_flow_failure(
-                        inbound, &dest, None, &snapshot, &decision, &err,
+                        inbound,
+                        &dest,
+                        domain.as_deref(),
+                        &snapshot,
+                        &decision,
+                        &err,
                     );
                     None
                 }

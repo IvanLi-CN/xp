@@ -34,13 +34,16 @@ router class:
 
 - `auto`: reads `/proc/meminfo` `MemTotal`; below 256 MiB selects `hard`,
   otherwise `soft`; an unreadable value falls back to `hard`.
-- `soft`: soft routers with ample RAM/disk. Allows the full configuration
-  ceilings: 10000 connections, 1024 KiB TCP buffers, 65536 DNS cache entries,
-  4096 rules, default tokio workers.
+- `soft`: soft routers with ample RAM/disk. Ceilings are 10000 connections,
+  1024 KiB TCP buffers, 65536 DNS cache entries, 4096 rules, 4096 Redir-Host
+  mappings, 1000 Fake-IP entries per direction, 128 sniffer failure entries,
+  64 KiB sniff buffers, 64 in-flight DNS queries, 64 management connections and
+  default tokio workers.
 - `hard`: memory-constrained routers around 128 MiB. Ceilings are 256
   connections, 16 KiB TCP buffers, 512 DNS cache entries, 1024 rules, 1024
-  domain associations, 16 in-flight DNS queries, 16 management connections and
-  one tokio worker per process.
+  Redir-Host mappings, 512 Fake-IP entries per direction, 128 sniffer failure
+  entries, 16 KiB sniff buffers, 16 in-flight DNS queries, 16 management
+  connections and one tokio worker per process.
 
 The profile is a ceiling, not a silent clamp for local configuration: a
 `config.json` value above the selected profile is rejected at startup, `Prepare`,
@@ -56,18 +59,26 @@ cluster projection or Raft.
 Operator preferences:
 
 - **Hard router (128–255 MiB), `hard` (auto)**: keep the shipped
-  `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries).
+  `config.json` (256 connections, 8 KiB buffers, 512 DNS cache entries,
+  `fake-ip` and sniffer enabled); the hard profile ceilings above remain
+  authoritative.
   Keep rules ≤1024 and avoid oversized rule subscriptions. Do not raise the
   limits or force `soft`.
 - **Soft router (ample RAM/disk), `soft` (auto)**: start from the shipped
   defaults, then raise `max_connections`, `tcp_buffer_kib` (64 KiB is a
-  reasonable high-RTT starting point), `dns.cache_entries` (4096–16384) and
+  reasonable high-RTT starting point), `dns.cache-max-size` (4096–16384) and
   rules (up to 4096) as needed. Disk is for upgrade staging/backups, not for
   DNS caches.
 
 Both classes keep the same upgrade/rollback rules and reserve enough free space
 for the upgrade transaction. Before copying a `config.json` between routers,
 check it against the target profile's ceilings.
+
+Before downgrading to a core that predates ADR 0062, restore `dns.upstream`
+(for example `1.1.1.1:53`) and `dns.cache_entries` (for example `512`) in
+`/etc/xp-client/config.json`; the old core requires both fields. Optionally
+restore `dns.bootstrap_upstream` as well. The new Mihomo `dns`/`sniffer` fields
+are ignored by the old core.
 
 `stop_service` delegates to `xp-client-uninstall --stop-only`, so stopping the
 service and removing the package share one process-cleanup sequence instead of
@@ -117,11 +128,16 @@ new tab keeps the page and LuCI under separate origins.
   other UDP protocol do not traverse the tunnel; unhandled UDP answers ICMP port
   unreachable instead of being silently dropped. DNS still works because the
   core answers it locally on port 53 (TCP and UDP).
-- A hysteria2 endpoint cannot run while `wan_iface` is set, because the QUIC
-  client has no interface binding. Such entries are reported as skipped at
-  import (`<name>: hysteria2 needs wan_iface cleared`) and config validation
-  rejects them with `hysteria2 cannot run with wan_iface set; clear wan_iface to use it`.
-  Clearing `wan_iface` is the operator action that enables them.
+- Hysteria2 QUIC UDP sockets are covered by `SocketProtector` / WAN interface
+  binding, so hysteria2 endpoints can coexist with `wan_iface`; operators do
+  not need to clear the binding.
+- The shipped configuration enables `fallback-filter.geoip`, but no GeoIP table
+  is bundled. Without `fallback`, validation rejects the missing table. With
+  `fallback` configured, unclassified public answers use `fallback` only and a
+  throttled warning is logged until a `routing.geoip` table is provided or
+  imported. Profile imports fetch the country table only when
+  `subscription.import_profile_network` is enabled and the profile contains
+  GEOIP rules/sub-rules/rule-providers or enables `fallback-filter.geoip`.
 
 ## LAN steering
 

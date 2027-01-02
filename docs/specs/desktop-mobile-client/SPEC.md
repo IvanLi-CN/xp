@@ -26,6 +26,9 @@
   DNS 转向及退出回滚。
 - **Managed Client**：以用户 `subscription_token` 消费
   `/api/sub/{subscription_token}/xp-client` 的客户端实例，不是集群节点。
+- **DNS Enhanced Mode**、**Redir-Host Mapping**、**Fake-IP**、**Sniffer**、**Rule Host** 与三种解析器角色
+  （**Default Resolver** / **Direct Resolver** / **Proxy Server Resolver**）按仓库 `GLOSSARY.md` 定义，由 ADR
+  0062 约束。
 - Interface：`xp-proxy-core` / `xp-transport` / `xp-client` 提供同进程 `ClientRuntime`、
   `PacketIo`、`SocketProtector` 与回环混合代理监听器；桌面与移动端界面由共享 `Slint` crate
   直接调用 Rust 接口驱动。
@@ -57,7 +60,7 @@
   `ClientRuntime` 之间必须通过进程内 Rust API 通信。
 - 文案与交互必须遵守仓库 `PRODUCT.md` 的冷静运维风格与术语约定（保留 `node`、`endpoint`、
   `quota`、`subscription`、`token`、`Mihomo` 等术语），敏感凭据在界面与日志中必须遮蔽或
-  不回显，且界面必须明示当前仅代理 TCP 与隧道内 DNS、不支持非 DNS UDP 中继。
+  不回显，且界面必须明示当前仅代理 TCP、DNS 由客户端本地解析，不支持非 DNS UDP 与 QUIC 嗅探。
 - 客户端必须遵循 **Slint Royalty-free Desktop, Mobile, and Web License v2.0**：顶层可达的
   「关于（About）」页必须内置展示官方 `AboutSlint` 署名组件，并显示与构建产物一致的版本号。
 - Inputs：用户操作、实时运行快照与构建版本元数据。
@@ -69,12 +72,15 @@
   受理 `SOCKS5 CONNECT` 与 `HTTP/1.1 CONNECT` / 普通 HTTP 代理请求。
 - 本地代理入口必须拒绝 `SOCKS5 UDP ASSOCIATE` 与其他非 TCP 转发请求并返回明确协议错误，
   不得静默丢弃请求。
-- 当代理请求携带域名目标时，入口必须先将主机名注入 `FlowContext.domain` 评估前置域名与端口
-  规则（命中时零 DNS 查询）；规则引擎必须保留并执行 `no-resolve` 语义——仅当
-  `FlowContext.dest` 为空且评估到未声明 `no-resolve` 的目的 IP、`GEOIP` 或 IP 类
-  `RULE-SET` 规则时，才必须经客户端内置 `Resolver`（遵循 `dns_route()`，不得调用宿主系统
-  明文 DNS）惰性解析一次并填入 `FlowContext.dest`，声明 `no-resolve` 的规则在无目的 IP 时
-  必须直接跳过。
+- 当代理请求携带域名目标时，入口必须先将主机名写入 `FlowContext` 的 `Host` 槽位（实现可沿用现有字段名）评估前置域名与端口规则（命中时零 DNS 查询）；规则引擎必须保留并执行
+  `no-resolve` 语义——
+  仅当 `FlowContext.dest` 为空且评估到未声明 `no-resolve` 的目的 IP、`GEOIP` 或 IP 类 `RULE-SET` 规则时，才必须经
+  **Default Resolver**（`nameserver` + `fallback` + `nameserver-policy`，不得经旧隧道 `dns_route()` 或宿主系统明文
+  DNS）惰性解析一次并填入 `FlowContext.dest`，声明 `no-resolve` 的规则在无目的 IP 时必须直接跳过。
+- 当代理请求目标为 IP 字面量且启用 **Sniffer** 时，入口必须在规则匹配前按与 TUN 相同的 `preHandle → sniff → rules`
+  顺序读取有界首包并恢复域名，保留已读前缀字节供后续转发；嗅探实际执行时（未开启、命中 `skip-src-address`/
+  `skip-dst-address`、嗅探失败缓存跳过或协议/端口不适用时不预读），`Reject` 可先读取嗅探字节再关闭（包括随后被
+  `skip-domain` 拒绝替换的情况），其余情况保持读取首包前关闭。
 - 命中代理端点时必须保留原始域名并直接编码进出站协议请求头；命中 `Direct` 且目标为域名时
   必须支持受保护的直连解析与 TCP 拨号，不得因目标非 IP 字面量而报错。
 - 经本地混合代理建立的会话必须与 TUN 路径共用同一套运行时 `Metrics` 记账（活跃连接数、
@@ -87,8 +93,8 @@
 ### REQ-DMC-SOCKET-PROTECT
 
 - 客户端必须通过跨平台 `SocketProtector` 抽象覆盖全部上游出站套接字，包括 `REALITY` TCP、
-  `SS2022` TCP、`Hysteria2` QUIC UDP、`Direct` 直连 TCP、策略组健康探测 TCP、服务器域名
-  引导 DNS 套接字，以及订阅/投影、规则提供器与 GeoIP 外部资源的 HTTP/HTTPS 拉取连接。
+  `SS2022` TCP、`Hysteria2` QUIC UDP、`Direct` 直连 TCP、策略组健康探测 TCP、全部 DNS 上游套接字（默认直连的 `nameserver`/
+  `fallback`/`nameserver-policy` 与代理端点引导/控制面引导 DNS），以及订阅/投影、规则提供器与 GeoIP 外部资源的 HTTP/HTTPS 拉取连接。
 - 订阅与外部资源拉取客户端必须显式禁用宿主系统代理继承（`no_proxy`），并在 **TUN Mode**
   下通过受保护套接字（或 Android 自身包名排除）绕过虚拟网卡，确保当前节点失效断流时仍可
   直连控制面拉取新配置自愈。
@@ -97,8 +103,7 @@
 - 策略组健康探测在探测代理端点成员时，校验测试 URL 非字面量私网或保留地址后必须直接将
   主机名经该候选成员自身隧道发起连接，不得预先调用宿主 `lookup_host` 明文解析；仅
   `DIRECT` 成员探测走受保护的直连解析。
-- 在 **TUN Mode** 下，任一上游套接字若未成功完成保护，客户端必须 fail-closed 中止该次拨号
-  并记录分类错误，不得继续发包造成路由回环。
+- 在 **TUN Mode** 下，任一上游套接字（含 DNS 上游与代理端点引导套接字）若未成功完成保护，客户端必须 fail-closed 中止该次拨号并记录分类错误，不得继续发包造成路由回环。
 - Android 平台必须通过 JNI 在套接字建连或发包前回调 `VpnService.protect(fd)`；macOS
   **TUN Mode** 必须通过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定当前默认物理上联接口索引，并
   在物理网络切换或休眠唤醒时刷新索引与连接池；Linux 平台必须沿用 `SO_BINDTODEVICE` 并覆盖
@@ -142,11 +147,14 @@
 
 ### REQ-DMC-CONFIG-SUB
 
-- 配置与稳定 `device-id` 必须使用原子写入流程保存在平台标准私有目录（macOS 采用 `0600`
-  文件权限并可选借助 Keychain 封装存储敏感令牌；Android 使用应用私有沙箱目录）。必须保持
-  `config.json` `schema_version: 1` 向后兼容既有路由器配置；桌面与移动端新增的本地参数
-  （**Client Ingress Mode**、本地混合代理回环端口、Android 分应用排除列表）必须作为带安全
-  缺省值的可选字段或独立宿主偏好文件存储，不得破坏既有配置加载。
+- 配置与稳定 `device-id` 必须使用原子写入流程保存在平台标准私有目录（macOS 采用 `0600` 文件权限并可选借助 Keychain 封装存储敏感令牌；Android 使用应用私有
+  沙箱目录）。必须保持 `config.json` `schema_version: 1` 增量兼容：`dns` 块采用 Mihomo 字段名与语义（`enhanced-mode`、
+  `nameserver`、`fallback`、`fallback-filter`、`nameserver-policy`、`respect-rules`、`fake-ip-*`、
+  `direct-nameserver`、`proxy-server-nameserver` 等），`sniffer` 块采用 Mihomo 字段与默认值，缺少
+  `sniffer` 字段的旧文档默认启用；旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作为加载迁移输入
+  （`bootstrap_upstream` 同时映射到 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`，
+  `upstream` 迁移为 `fallback`），新文档只写新字段，旧二进制降级前需恢复旧字段；旧 core 忽略新增字段。桌面与移动端新增的本地参数
+  （**Client Ingress Mode**、本地混合代理回环端口、Android 分应用排除列表）必须作为带安全缺省值的可选字段或独立宿主偏好文件存储，不得破坏既有配置加载。
 - 客户端必须兼容 [托管客户端规范](../managed-client/SPEC.md) 的
   `GET /api/sub/{subscription_token}/xp-client` 投影契约：每次拉取携带
   `X-XP-Client-Device` 与 `X-XP-Client-Version` 请求头，遵循本地优先与粘性策略规则，拉取
@@ -155,10 +163,30 @@
   `quota_reset`）随 `projection` 块一并原子持久化到 `config.json`，使冷启动无需联网即可
   只读展示，并在切换为 Mihomo 订阅时随 `projection` 一并清空。
 - 客户端必须同时复用既有 Mihomo 订阅与分享链接导入逻辑，不得新增第三套订阅格式。
+- Mihomo profile 的 `dns:` 与 `sniffer:` 段仅在显式配置开关 `subscription.import_profile_network: true` 时导入；导入保
+  持宽松诊断语义，开关关闭时本地配置权威；仅在开关开启且 profile 含 GEOIP 规则/子规则/rule-provider，或启用
+  `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表。
 - 界面必须以只读方式展示投影携带的节点周期预算（`quota.limits[]`）以及本机上下行流量、
   连接数与 DNS 统计，不得根据配额预算在客户端侧拦截或封禁流量。
 - Inputs：订阅 URL / 分享链接、用户本地覆盖配置与运行期投影响应。
 - Outputs：原子落盘的私有配置、设备回报请求头、更新后的运行时快照与只读状态视图。
+
+### REQ-DMC-DNS
+
+- 桌面与移动端客户端必须复用 `xp-client` 的 `Resolver`/`Sniffer` 实现 ADR 0062 的 Mihomo 对齐 DNS/嗅探语义；
+  `dns`/`sniffer` 字段、校验、解析器角色、上游拨号、增强模式、映射/fake-ip 池、`RuleHost`/GEOIP 与热重载契约
+  以 ADR 0062 和 `GLOSSARY.md` 为准，`config.json` 保持 `schema_version: 1`。
+- 旧 `dns.upstream`/`dns.bootstrap_upstream`/`dns.cache_entries` 仅作迁移输入（`bootstrap_upstream` 同时映射到
+  `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`，`upstream` 迁移为 `fallback`）；
+  缺少 `sniffer`
+  字段的旧文档默认启用。`subscription.import_profile_network` 默认关闭，开启时宽松导入，并在 profile 含 GEOIP
+  规则/子规则/rule-provider 或启用 `fallback-filter.geoip` 时补充拉取国家表；`diagnostics.flow_decisions` 默认关闭，
+  日志路径重建与限流见 ADR 0062。
+- TUN 与本地混合代理共用 `preHandle → sniff → GEOIP → rules → dial` 顺序；`normal` 不做映射/`preHandle`，
+  `redir-host` 映射使用固定 10 分钟宽限且只记录全局单播，`fake-ip` 按域名分配并支持过滤；嗅探仅 TCP
+  （TLS/HTTP1/HTTP2），不实现 QUIC 嗅探/UDP 中继；`override-destination: false` 时保留目的 IP 供 GEOIP 匹配。
+- Inputs：配置快照、TUN 与本地混合代理连接、本地 UDP/TCP 53 查询与嗅探首包。
+- Outputs：解析结果、规则决策、恢复的域名与可选流级诊断日志。
 
 ## Verification
 
@@ -174,7 +202,7 @@
 
 - Method：通过自动化单元测试与集成测试驱动回环混合代理（`SOCKS5 CONNECT`、
   `HTTP/1.1 CONNECT`、普通 HTTP 代理、`UDP ASSOCIATE` 拒绝、域名规则零 DNS 命中、无
-  `no-resolve` 的 `GEOIP` / `IP-CIDR` 触发内置 `Resolver` 惰性解析、带 `no-resolve` 跳过
+  `no-resolve` 的 `GEOIP` / `IP-CIDR` 触发 **Default Resolver** 惰性解析、带 `no-resolve` 跳过
   解析、`Direct` 域名目标拨号与共享 `Metrics` 记账）以及模拟失败的 `SocketProtector`
   （覆盖 TCP、QUIC UDP、引导 DNS、健康探测、`fetch` 拉取、宿主 DNS 不可信或默认 DNS 端点
   失效下的成员探测切换，以及代理失效下 `no_proxy` 自愈与 `Hysteria2` 共存）。
@@ -190,12 +218,45 @@
 
 - Method：复用 `docs/specs/managed-client/fixtures/projection-v1.json` 共享夹具与本地 HTTP
   测试桩验证配置原子落盘、设备请求头、失败保留旧集合、空集合权威停流、`quota.limits[]`
-  持久化与冷启动只读展示、切换 Mihomo 清理旧配额、旧配置兼容以及分享链接导入。
+  持久化与冷启动只读展示、切换 Mihomo 清理旧配额、旧配置兼容、旧 `dns.upstream`/`dns.bootstrap_upstream` 迁移、profile `dns`/
+  `sniffer` 导入开关（含 profile 含 GEOIP 规则或开启 `fallback-filter.geoip` 时补充拉取对应国家 GeoIP 表）以及分享链接导入。
 - covers: `REQ-DMC-CONFIG-SUB`
 - Pass condition：请求包含有效 `X-XP-Client-Device` 与 `X-XP-Client-Version`；拉取失败后
   旧端点集合与选择保持不变；空集合触发停流且无错误状态；`quota.limits[]` 冷启动可读且切换
-  Mihomo 后清空；不含终端扩展字段的既有 `schema_version: 1` 配置可直接加载；本地不执行
-  流量配额封禁。
+  Mihomo 后清空；不含终端扩展字段的既有 `schema_version: 1` 配置可直接加载；旧 DNS 字段迁移为 Mihomo 字段且 `bootstrap_upstream` 同时映
+  射 `nameserver`、`proxy-server-nameserver` 与 `direct-nameserver`；profile 导入仅在开关开启时覆盖本地配置，并在 profile
+  含 GEOIP 规则或启用 `fallback-filter.geoip` 时触发对应国家 GeoIP 表补充拉取，开关关闭时
+  本地配置与 GeoIP 表不变；本地不执行流量配额封禁。
+
+### VER-DMC-DNS
+
+- Method：单元测试与端到端测试覆盖 **Default Resolver**（并发/懒查 fallback、geoip CN 过滤与私网豁免、`ipcidr` 不豁免、
+  `nameserver-policy` 绕过、`fallback-filter.domain`、多服务器并发首胜、非 IP qtype、TTL 缓存、上游失败返回
+  `SERVFAIL`）、上游拨号（默认直连受保护、`#DIRECT`/`#RULES`/`#<proxy>`、代理强制 TCP、`udp://#<proxy>` 拒绝、
+  `respect-rules` 作用域与 `proxy-server-nameserver` 非空校验、bootstrap 字段直连校验：拒绝 `#RULES`/`#<proxy|group>`，
+  允许无 fragment 或 `#DIRECT`，`default-nameserver` 仅纯 IP、主机名服务器经 `default-nameserver`、
+  `proxy-server-nameserver-policy` 匹配与回退及非空校验）、**Direct Resolver** / **Proxy Server Resolver** 接线、
+  `normal` 模式（无映射、无 `preHandle`）、`redir-host` 映射（10 分钟宽限、LRU）、
+  `fake-ip`（分配/回绕/过滤/TTL/SVCB/HTTPS/AAAA/
+  `fake-ip-disable-mapping`）、`preHandle`（`fake-ip-range` 内缺映射报错与范围外真实 IP 放行）、嗅探（分片 TLS、HTTP/1、
+  HTTP/2 HPACK、skip/force/`parse-pure-ip`/`override-destination`、失败缓存、`Reject` 时机、
+  `local_proxy` IP 目标）、
+  `RuleHost` 与 GEOIP 语义、`fallback-filter.geoip` 缺国家表且无 `fallback` 时校验失败、
+  有 `fallback` 时降级为仅用 fallback、
+  DNS 热重载（清应答缓存，保留映射/fake 池，`normal`/离开 `fake-ip`/`fake-ip-range` 例外）、
+  `diagnostics.flow_decisions` 限流与 `client_log` 路径重建，以及 rule 模式下海外代理节点的国内 GeoDNS 与短 TTL/共享
+  CDN/DoH 端到端场景。
+- covers: `REQ-DMC-DNS`
+- Pass condition：`nameserver` + `fallback` + `fallback-filter` 按 Mihomo 语义选择答案（启用 `geoip` 时须属于
+  `geoip-code` 或属于其豁免地址，且启用 `ipcidr` 时不在 `ipcidr` 才采用主结果），未列入域名白名单但国内解析为 CN IP 的
+  站点/CDN 在 TUN 与混合代理下命中 `GEOIP,CN,DIRECT`，境外域名采用 fallback 且不采用国内污染答案；上游失败返回
+  `SERVFAIL`；短 TTL、应用缓存 IP、共享 CDN IP 与 DoH 场景下白名单域名经 fake-ip 或 redir-host + 嗅探仍命中域名规则
+  直连；代理上游仅走 DNS-over-TCP；bootstrap 字段非法 fragment 被拒绝且 `proxy-server-nameserver` 非空要求生效；
+  `normal` 不记录映射且不执行 `preHandle`；`preHandle` 对 `fake-ip-range` 内缺映射报错、范围外真实 IP 放行并可按序嗅探；
+  缺对应 GeoIP 表且未配置 `fallback` 时校验失败，配置 `fallback` 时将未豁免公网答案视为未分类并仅使用 `fallback`；
+  `proxy-server-nameserver-policy` 按匹配与回退规则生效且非空时要求
+  `proxy-server-nameserver` 非空；DNS 与嗅探热重载不中断映射；日志开关可验证单条流的命中规则与出口，日志文件或目录被
+  外部删除后仍写入重建路径。
 
 ### VER-DMC-MACOS-HOST
 
@@ -231,6 +292,7 @@
 - [ADR 0055：客户端软硬路由资源档位](../../adr/0055-client-resource-profiles.md)
 - [ADR 0056：桌面与移动端同进程 Slint 界面壳](../../adr/0056-in-process-slint-client-shell.md)
 - [ADR 0057：客户端流量入口分层与出站套接字保护](../../adr/0057-client-ingress-modes-and-socket-protection.md)
+- [ADR 0062：客户端 rule 模式 DNS、域名还原与嗅探对齐 Mihomo](../../adr/0062-client-mihomo-dns-and-sniffing.md)
 
 ## References
 

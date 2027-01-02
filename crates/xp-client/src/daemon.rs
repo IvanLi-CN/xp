@@ -3,10 +3,10 @@
 use crate::config::{ClientConfig, DEFAULT_SUBSCRIPTION_REFRESH_SECS, Endpoint, ensure_client_key};
 use crate::control::{self, GenerationState, StatusReply};
 use crate::daemon_util::{
-    apply_imported_report, create_tun, csp_nonce, fetch_options_for_config, prune_empty_groups,
-    prune_invalid_group_selections, redact, reject_redacted, remap_endpoint_references,
-    restart_required, routing_revision, selected_endpoint_survives, sync_routing_selection,
-    transport_kind, usable_endpoints,
+    apply_imported_report, create_tun, csp_nonce, fetch_options_for_config,
+    imports_profile_network, prune_empty_groups, prune_invalid_group_selections, redact,
+    reject_redacted, remap_endpoint_references, restart_required, routing_revision,
+    selected_endpoint_survives, sync_routing_selection, transport_kind, usable_endpoints,
 };
 use crate::http::{REQUEST_TIMEOUT, Request, read_request, respond_html, respond_json, secret_eq};
 use crate::policy_groups::ProxyGroup;
@@ -740,18 +740,19 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                 text: String,
             }
             let import: Import = request.json()?;
-            let (client_key, fetch_options) = {
+            let (client_key, fetch_options, import_net) = {
                 let _write = state.config.lock().await;
                 let mut config = ClientConfig::load(&state.config_path)?;
                 let had_key = config
                     .reality_private_key
                     .as_deref()
-                    .is_some_and(|key| key.len() >= 32);
+                    .is_some_and(|k| k.len() >= 32);
                 let key = ensure_client_key(&mut config)?;
                 if !had_key {
                     store::save(&state.config_path, &config)?;
                 }
-                (key, fetch_options_for_config(&config))
+                let import_net = imports_profile_network(&config);
+                (key, fetch_options_for_config(&config), import_net)
             };
             let report = match import.kind.as_str() {
                 "mihomo" => {
@@ -760,6 +761,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                         &client_key,
                         &state.pull_headers(),
                         &fetch_options,
+                        import_net,
                     )
                     .await?
                 }
@@ -769,6 +771,7 @@ async fn route(request: &Request, state: &DaemonState) -> Result<Value> {
                         &client_key,
                         &state.pull_headers(),
                         &fetch_options,
+                        import_net,
                     )
                     .await?
                 }
