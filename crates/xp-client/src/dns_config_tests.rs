@@ -200,6 +200,27 @@ fn valid_mihomo_dns_and_sniffer_config() {
 }
 
 #[test]
+fn empty_geoip_table_is_rejected() {
+    let cfg: ClientConfig = serde_json::from_value(serde_json::json!({
+        "schema_version": 1,
+        "tun": {"name": "xp0", "mtu": 1420},
+        "limits": {"max_connections": 256, "tcp_buffer_kib": 8},
+        "dns": {"fallback-filter": {"geoip": true}},
+        "routing": {"geoip": {"cn": ["", "# comment"]}}
+    }))
+    .expect("config");
+    let error = cfg
+        .validate_with(ResourceProfile::Soft)
+        .expect_err("empty table");
+    assert!(
+        error
+            .to_string()
+            .contains("requires routing.geoip table cn"),
+        "{error}"
+    );
+}
+
+#[test]
 fn rule_set_matchers_are_rejected() {
     for field in [
         serde_json::json!({ "nameserver-policy": { "rule-set:cn": ["223.5.5.5:53"] } }),
