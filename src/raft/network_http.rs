@@ -1,6 +1,6 @@
 use crate::{
     control_plane_mesh::{
-        LegacyRaftRpcResponse, MeshAwareHttpClient, MeshPeerTarget, MeshRequest, MeshRequestError,
+        MeshAwareHttpClient, MeshPeerTarget, MeshRequest, MeshRequestError, PeerRequestResponse,
         build_mesh_http_client, build_unauthenticated_mesh_http_client, peer_target_from_node,
     },
     internal_auth::InternalRoute,
@@ -265,8 +265,8 @@ impl HttpNetwork {
                     )
                     .await
                     .map(|response| match response {
-                        LegacyRaftRpcResponse::Verified(response) => Some(response),
-                        LegacyRaftRpcResponse::LegacyRouteNotFound => None,
+                        PeerRequestResponse::Verified(response) => Some(response),
+                        PeerRequestResponse::PredecessorNotFound => None,
                     })
             } else {
                 self.client
@@ -390,45 +390,6 @@ impl HttpNetwork {
             .decompose_infallible()
             .map_err(|fatal| RPCError::Unreachable(Unreachable::new(&fatal)))
     }
-
-    async fn transfer_leader(
-        &self,
-        rpc: &TransferLeaderRequest<TypeConfig>,
-        option: RPCOption,
-    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        let path = "/raft/transfer-leader";
-        let response = self
-            .post_json_raw_allow_legacy_raft_not_found(path, rpc, option)
-            .await
-            .map_err(|e| {
-                tracing::warn!(
-                    target = "xp::raft::network_http",
-                    target_id = self.target,
-                    url = %self.url(path),
-                    error = %e,
-                    "raft transfer-leader rpc unreachable"
-                );
-                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
-            })?;
-        let Some(response) = response else {
-            return Err(RPCError::Unreachable(Unreachable::new(
-                &std::io::Error::other("raft peer does not implement transfer-leader"),
-            )));
-        };
-        let result: Result<TransferLeaderResponse<TypeConfig>, RaftError<TypeConfig>> = response
-            .error_for_status()
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
-            })?
-            .json()
-            .await
-            .map_err(|e| {
-                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
-            })?;
-        result
-            .decompose_infallible()
-            .map_err(|fatal| RPCError::Unreachable(Unreachable::new(&fatal)))
-    }
 }
 
 async fn mesh_target_for_raft(
@@ -513,7 +474,7 @@ impl RaftNetworkV2<TypeConfig> for HttpNetworkV2 {
         rpc: TransferLeaderRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.inner.inner().transfer_leader(&rpc, option).await
+        RaftNetworkV2::transfer_leader(&mut self.inner, rpc, option).await
     }
 
     fn backoff(&self) -> Option<Backoff> {
@@ -553,6 +514,45 @@ impl LegacyRaftNetwork<TypeConfig> for HttpNetwork {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig, RaftError<TypeConfig>>> {
         self.post_raft_result("/raft/vote", &rpc, option).await
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let path = "/raft/transfer-leader";
+        let response = self
+            .post_json_raw_allow_legacy_raft_not_found(path, &rpc, option)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    target = "xp::raft::network_http",
+                    target_id = self.target,
+                    url = %self.url(path),
+                    error = %e,
+                    "raft transfer-leader rpc unreachable"
+                );
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            })?;
+        let Some(response) = response else {
+            return Err(RPCError::Unreachable(Unreachable::new(
+                &std::io::Error::other("raft peer does not implement transfer-leader"),
+            )));
+        };
+        let result: Result<TransferLeaderResponse<TypeConfig>, RaftError<TypeConfig>> = response
+            .error_for_status()
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            })?
+            .json()
+            .await
+            .map_err(|e| {
+                RPCError::Unreachable(Unreachable::new(&std::io::Error::other(e.to_string())))
+            })?;
+        result
+            .decompose_infallible()
+            .map_err(|fatal| RPCError::Unreachable(Unreachable::new(&fatal)))
     }
 }
 

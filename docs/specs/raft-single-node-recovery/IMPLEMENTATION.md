@@ -8,6 +8,8 @@
   traffic, and their endpoints must survive a rejoin unchanged.
 - Recovery leaves `missing_desired_members` non-empty by design. Each retired node is then either
   rejoined under its existing identity or removed through an explicit permanent-absence eviction.
+- When rewriting `current_meta.json`, recovery preserves the derived `snapshot_id` slot so a
+  subsequent 0.9 binary rollback can still validate the existing snapshot payload.
 - `docs/ops/README.md` contains the operator recovery procedure.
 
 ## Delivery Milestones

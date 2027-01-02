@@ -127,7 +127,7 @@ async fn legacy_raft_pre_vote_accepts_unsigned_404_without_protocol_failure() {
             )
             .await
             .unwrap_or_else(|error| panic!("legacy {path} 404 must not fail: {error}"));
-        assert!(matches!(result, LegacyRaftRpcResponse::LegacyRouteNotFound));
+        assert!(matches!(result, PeerRequestResponse::PredecessorNotFound));
     }
 
     let error = client
@@ -212,7 +212,7 @@ async fn signed_mesh_raft_legacy_404_is_limited_to_new_routes() {
             )
             .await
             .unwrap_or_else(|error| panic!("signed Mesh {path} 404 must not fail: {error}"));
-        assert!(matches!(result, LegacyRaftRpcResponse::LegacyRouteNotFound));
+        assert!(matches!(result, PeerRequestResponse::PredecessorNotFound));
     }
     assert_eq!(mesh_requests.load(Ordering::SeqCst), 2);
 

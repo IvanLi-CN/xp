@@ -16,6 +16,17 @@ struct PersistedStateMachineMeta {
     snapshot_install_pending: bool,
 }
 
+pub(crate) fn rewrite_snapshot_meta(
+    raw: &[u8],
+    last_membership: &crate::raft::types::StoredMembership,
+) -> Result<Vec<u8>, String> {
+    let mut snap: crate::raft::types::SnapshotMeta =
+        serde_json::from_slice(raw).map_err(|e| format!("parse current_meta.json: {e}"))?;
+    snap.last_membership = last_membership.clone();
+    crate::raft::storage::file::snapshot_meta_json_bytes(&snap)
+        .map_err(|e| format!("serialize current_meta.json: {e}"))
+}
+
 pub(crate) fn read_persisted_state(
     storage: &crate::state::history_storage::HistoryStorage,
 ) -> Result<crate::state::PersistedState, ExitError> {
@@ -302,24 +313,9 @@ pub async fn run(paths: Paths, args: XpRecoverSingleNodeArgs) -> Result<(), Exit
                 ),
             )
         })?;
-        let mut snap: crate::raft::types::SnapshotMeta = serde_json::from_slice(&raw_snap)
-            .map_err(|e| {
-                ExitError::new(
-                    5,
-                    format!("raft_recovery_error: parse current_meta.json: {e}"),
-                )
-            })?;
-        snap.last_membership = sm.last_membership.clone();
-        fs::write(
-            &store_paths.snapshot_meta_json,
-            serde_json::to_vec_pretty(&snap).map_err(|e| {
-                ExitError::new(
-                    5,
-                    format!("raft_recovery_error: serialize current_meta.json: {e}"),
-                )
-            })?,
-        )
-        .map_err(|e| {
+        let snapshot_meta_bytes = rewrite_snapshot_meta(&raw_snap, &sm.last_membership)
+            .map_err(|e| ExitError::new(5, format!("raft_recovery_error: {e}")))?;
+        fs::write(&store_paths.snapshot_meta_json, snapshot_meta_bytes).map_err(|e| {
             ExitError::new(
                 5,
                 format!(

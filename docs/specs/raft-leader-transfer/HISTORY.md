@@ -27,19 +27,20 @@
   `/raft/transfer-leader` RPCs. A 0.9 peer lacking `/raft/pre-vote` answers an unsigned 404 and XP
   treats it as granting to keep a mixed cluster live, including the unsigned 404 from a 0.9 outer
   SPA fallback on the production Mesh/public and `CircuitOpen` direct-recovery paths; signed 404
-  responses and transport failures are
-  never grants. Full Pre-Vote
-  protection requires every voter upgraded. Named-field JSON Vote, AppendEntries, and
+  responses and transport failures are never grants. Full Pre-Vote protection requires every
+  voter upgraded. Named-field JSON Vote, AppendEntries, and
   ForwardToLeader messages are cross-version compatible (new fields optional); serialized error
   bodies are not. XP keeps the chunked v1 snapshot and append wire through `openraft-legacy`, and
   rewrites the v1 `SnapshotMeta.snapshot_id` to the payload's derived `snapshot-{index}` identity
   so 0.9 receivers accept 0.10 leader snapshots. Local snapshot metadata persists the derived
-  `snapshot_id` slot and named-field JSON Vote, Entry, membership, and snapshot payloads remain
-  0.9-readable, so binary rollback does not require restoring the Raft data directory.
+  `snapshot_id` slot (including after `recover-single-node` rewrites `current_meta.json`) and
+  named-field JSON Vote, Entry, membership, and snapshot payloads remain 0.9-readable, so binary
+  rollback does not require restoring the Raft data directory.
 - `/api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
   `leaderless_for_secs` (null only for a leader; stale committed leader votes still report contact
-  age). `xp-infra audit` fails persistent leaderless/stale-contact followers and local apply-lag
-  while keeping the existing `cluster_role` and `cluster_sync` checks.
+  age). `xp-infra audit` fails persistent leaderless/stale-contact followers, older followers with
+  empty `leader_api_base_url` and no additive `leaderless_for_secs`, and local apply-lag while
+  keeping the existing `cluster_role` and `cluster_sync` checks.
 
 ## Replacements / Background
 

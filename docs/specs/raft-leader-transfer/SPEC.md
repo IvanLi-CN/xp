@@ -127,13 +127,16 @@
   observed, including while the local committed vote still names a stale leader).
 - `xp-infra audit` MUST fail `cluster_leader` for a follower once `leaderless_for_secs` reaches
   300 seconds, even when `leader_api_base_url` still names the stale leader, while reporting a
-  shorter empty-URL startup transient as `INFO cluster_leader_startup_transient`. It MUST fail
+  shorter empty-URL startup transient as `INFO cluster_leader_startup_transient`. A follower with
+  an absent `leaderless_for_secs` field and empty `leader_api_base_url` MUST also fail. It MUST fail
   `cluster_applied` when local `last_log_index - (last_applied or 0)` exceeds 1000 entries,
   treating asymmetric null or missing applied/log indices as transient unless the available
   numeric value proves excess lag or contradicts the other index (for example numeric
   `last_applied` with null/missing `last_log_index` fails).
-- Additive fields absent from an older server MUST preserve the prior audit behavior; explicit
-  malformed values MUST fail normalization.
+- Additive fields absent from an older server MUST preserve the prior audit behavior only when
+  `leader_api_base_url` is non-empty; an older follower with empty `leader_api_base_url` MUST fail
+  `cluster_leader` because it cannot prove a live leader. Explicit malformed values MUST fail
+  normalization.
 - The existing `cluster_role` and `cluster_sync` checks and `/api/health` readiness contract MUST
   remain unchanged.
 - `cluster_applied` compares only local `last_log_index` and `last_applied`; cross-node

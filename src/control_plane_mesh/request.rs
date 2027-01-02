@@ -23,12 +23,7 @@ pub(crate) enum CapabilityProbeResponse {
 }
 
 #[derive(Debug)]
-pub(crate) enum LegacyRaftRpcResponse {
-    Verified(reqwest::Response),
-    LegacyRouteNotFound,
-}
-
-pub(super) enum PeerRequestResponse {
+pub(crate) enum PeerRequestResponse {
     Verified(reqwest::Response),
     PredecessorNotFound,
 }
@@ -136,7 +131,7 @@ impl MeshAwareHttpClient {
         request: MeshRequest,
         cluster_ca_key_pem: &str,
         cluster_ca_cert_pem: &str,
-    ) -> Result<LegacyRaftRpcResponse, MeshRequestError> {
+    ) -> Result<PeerRequestResponse, MeshRequestError> {
         if request.method != reqwest::Method::POST
             || !matches!(
                 request.path_and_query.as_str(),
@@ -150,20 +145,15 @@ impl MeshAwareHttpClient {
                     .to_string(),
             ));
         }
-        let response = self
-            .send_peer_request_with_legacy_not_found(
-                peer,
-                request,
-                cluster_ca_key_pem,
-                cluster_ca_cert_pem,
-                true,
-                gate::PublicFallbackPolicy::Always,
-                None,
-            )
-            .await?;
-        Ok(match response {
-            PeerRequestResponse::Verified(response) => LegacyRaftRpcResponse::Verified(response),
-            PeerRequestResponse::PredecessorNotFound => LegacyRaftRpcResponse::LegacyRouteNotFound,
-        })
+        self.send_peer_request_with_legacy_not_found(
+            peer,
+            request,
+            cluster_ca_key_pem,
+            cluster_ca_cert_pem,
+            true,
+            gate::PublicFallbackPolicy::Always,
+            None,
+        )
+        .await
     }
 }

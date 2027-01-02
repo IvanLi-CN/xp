@@ -46,8 +46,9 @@ healthy leader.
   snapshot transfer id to the payload's derived `snapshot-{index}` identity.
 - `GET /api/cluster/info` exposes follower `state`, `last_applied`, `last_log_index`, and
   `leaderless_for_secs` (null only for a leader; stale committed leader votes still report contact
-  age); `xp-infra audit` fails persistent leaderless/stale-contact followers and local apply lag
-  while preserving `cluster_role` and `cluster_sync`.
+  age); `xp-infra audit` fails persistent leaderless/stale-contact followers, older followers with
+  empty `leader_api_base_url` and no additive `leaderless_for_secs`, and local apply lag while
+  preserving `cluster_role` and `cluster_sync`.
 
 ## Considered Options
 

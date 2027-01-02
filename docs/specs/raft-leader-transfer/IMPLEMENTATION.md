@@ -51,11 +51,14 @@
   `leaderless_for_secs` from live Raft metrics and XP-tracked last leader contact (surviving
   OpenRaft clearing `last_leader_contact` on vote change) or process start. `xp-infra` normalizes
   and audits `cluster_leader` (300-second persistent leaderless/stale-contact threshold with
-  transient INFO) and `cluster_applied` (1000-entry local apply-lag threshold, treating asymmetric
-  null/missing indices as transient unless a numeric side proves excess lag or contradiction).
+  transient INFO, and failing an older follower with empty `leader_api_base_url` when the additive
+  `leaderless_for_secs` field is absent) and `cluster_applied` (1000-entry local apply-lag
+  threshold, treating asymmetric null/missing indices as transient unless a numeric side proves
+  excess lag or contradiction).
 - Local Raft snapshot metadata persists the derived `snapshot_id` slot and named-field JSON Vote,
   Entry, membership, and snapshot payloads remain 0.9-readable; binary rollback can read
-  0.10-written Raft data without a data-dir restore.
+  0.10-written Raft data without a data-dir restore, including after `recover-single-node`
+  rewrites `current_meta.json`.
 - The operator-facing command, automatic election control, and failure boundaries are documented in
   `docs/ops/README.md`, `docs/ops/docker.md`, `docs/ops/env/xp.env.example`, `GLOSSARY.md`, and
   `docs/adr/0058-node-local-raft-automatic-election-switch.md`.
@@ -67,9 +70,10 @@
   `snapshot_migration` and persisted legacy snapshot metadata), `raft::network_http::tests`
   (signed/unsigned legacy 404 and CircuitOpen direct recovery),
   `control_plane_mesh::mesh_fallback_tests`, `pre_vote`, `cluster_info`,
-  `raft_replication_smoke`, and `forwarding_raft_facade_forwarding`.
-- Pre-Vote one-way-partition regression and multi-voter failover are repeated to verify zero
-  timing flake.
+  `raft_replication_smoke`, `forwarding_raft_facade_forwarding`, and
+  `raft_recovery_retired_tests` (snapshot metadata rewrite).
+- Pre-Vote one-way-partition regression and multi-voter failover run under a serialized cluster
+  test lock and are repeated ten times to verify zero timing flake.
 - Skill and repository gates: `bun test` in `skills/xp-infra`,
   `python3 scripts/check-style-budget.py`, `bun run check:fixture-policy`, and
   `bunx --no-install dprint check`.

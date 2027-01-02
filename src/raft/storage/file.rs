@@ -319,16 +319,17 @@ struct PersistedSnapshotMeta {
     snapshot_id: String,
 }
 
+pub(crate) fn snapshot_meta_json_bytes(meta: &SnapshotMeta) -> Result<Vec<u8>, serde_json::Error> {
+    serde_json::to_vec_pretty(&PersistedSnapshotMeta {
+        last_log_id: meta.last_log_id,
+        last_membership: meta.last_membership.clone(),
+        snapshot_id: legacy_mesh::snapshot_identity(meta),
+    })
+}
+
 async fn write_snapshot_meta(path: &Path, meta: &SnapshotMeta) -> Result<(), std::io::Error> {
-    write_json(
-        path,
-        &PersistedSnapshotMeta {
-            last_log_id: meta.last_log_id,
-            last_membership: meta.last_membership.clone(),
-            snapshot_id: legacy_mesh::snapshot_identity(meta),
-        },
-    )
-    .await
+    let bytes = snapshot_meta_json_bytes(meta).map_err(std::io::Error::other)?;
+    write_owned_bytes(path.to_path_buf(), bytes).await
 }
 #[derive(Debug)]
 struct StateMachineInner {

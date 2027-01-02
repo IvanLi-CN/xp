@@ -149,9 +149,10 @@ export function normalizeBasic(text: string, now = Date.now()): Observation {
   const clusterLeader =
     clusterRole === "leader" ||
     (clusterRole === "follower" &&
-      (leaderlessForSecs === undefined ||
-        (typeof leaderlessForSecs === "number" &&
-          leaderlessForSecs < CLUSTER_LEADERLESS_FAIL_SECS)));
+      (leaderlessForSecs === undefined
+        ? leaderApiBaseUrl !== ""
+        : typeof leaderlessForSecs === "number" &&
+          leaderlessForSecs < CLUSTER_LEADERLESS_FAIL_SECS));
   const clusterApplied = clusterAppliedHealthy(lastApplied, lastLogIndex);
   const ddnsEnabled = explicitBoolean(r.ddns_enabled, "ddns_enabled");
   const ddns = jsonObject(r.ddns_state_json, "ddns_state_json", ddnsEnabled);

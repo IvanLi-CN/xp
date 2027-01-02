@@ -440,7 +440,12 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
         },
         true,
       ],
-      ["old server without additive fields", { role: "follower" }, true],
+      [
+        "old server without additive fields and leader URL",
+        { role: "follower", leader_api_base_url: "https://leader.example.test" },
+        true,
+      ],
+      ["old server without additive fields and empty URL", { role: "follower" }, false],
       [
         "follower null leaderless",
         { role: "follower", leader_api_base_url: "", leaderless_for_secs: null },

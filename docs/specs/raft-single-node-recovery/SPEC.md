@@ -62,7 +62,8 @@ None
 - 行为：
   - 将 Raft membership voters 收缩为“仅当前节点”。
   - 当前节点在 membership 的 `NodeMeta` 必须被更新为 `XP_API_BASE_URL` 对应的值。
-  - 若 snapshot meta 存在，必须同步更新其 `last_membership`，避免重启后回滚到旧 membership。
+  - 若 snapshot meta 存在，必须同步更新其 `last_membership`，并保留由 `last_log_id` 派生的
+    `snapshot_id` 槽位，避免重启后回滚到旧 membership 或破坏 0.9 二进制回滚兼容性。
   - **不得**删除任何 DesiredState Node 或 Endpoint。Raft 收缩后每个被淘汰节点都会成为
     `missing_desired_members`，但其中可能包含仍在服务用户流量的机器。用控制面一致换取
     数据面中断是不可接受的取舍。

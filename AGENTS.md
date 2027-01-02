@@ -50,8 +50,9 @@
 - `GET /api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
   `leaderless_for_secs` (null only for a leader; non-leaders report time since last leader
   contact or process start, including stale committed leader votes); `xp-infra audit` fails a
-  follower at 300 seconds leaderless or stale leader contact and fails local apply-lag above 1000
-  entries while keeping `/api/health` readiness semantics unchanged.
+  follower at 300 seconds leaderless or stale leader contact, fails an older follower with empty
+  `leader_api_base_url` when the additive `leaderless_for_secs` field is absent, and fails local
+  apply-lag above 1000 entries while keeping `/api/health` readiness semantics unchanged.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
   source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is

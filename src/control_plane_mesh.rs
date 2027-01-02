@@ -41,8 +41,7 @@ use circuit::{
 };
 pub use error::MeshRequestError;
 use error::{classify_mesh_failure, preserve_ambiguous_dispatch, public_timeout};
-use request::PeerRequestResponse;
-pub(crate) use request::{CapabilityProbeResponse, LegacyRaftRpcResponse};
+pub(crate) use request::{CapabilityProbeResponse, PeerRequestResponse};
 pub use request::{MeshRequest, PeerDirectPath};
 use request_flow::direct_mesh_is_eligible;
 pub(super) use retry::{SignedSendError, signed_headers, signed_send};

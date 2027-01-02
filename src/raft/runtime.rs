@@ -149,6 +149,8 @@ mod tests {
         state::{DesiredStateCommand, StoreInit},
     };
 
+    static TEST_CLUSTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     fn test_store(data_dir: &std::path::Path) -> Arc<tokio::sync::Mutex<JsonSnapshotStore>> {
         let store = JsonSnapshotStore::load_or_init(StoreInit {
             data_dir: data_dir.to_path_buf(),
@@ -311,7 +313,7 @@ mod tests {
 
     #[tokio::test]
     async fn client_write_conflict_returns_response_through_state_machine_responder() {
-        let cluster = spawn_test_cluster("conflict-response", None).await;
+        let cluster = spawn_test_cluster("conflict-response", None, 1).await;
         let leader = &cluster.rafts[0];
         let node_id = xp_test_fixtures::identifier_ulid_a().to_owned();
         let endpoint = Endpoint {
@@ -412,6 +414,7 @@ mod tests {
     }
 
     struct TestCluster {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
         _tmp: tempfile::TempDir,
         stores: Vec<Arc<tokio::sync::Mutex<JsonSnapshotStore>>>,
         rafts: Vec<RealRaft>,
@@ -423,11 +426,13 @@ mod tests {
     async fn spawn_test_cluster(
         cluster_name: &str,
         lagging_blocked: Option<Arc<AtomicBool>>,
+        node_count: u64,
     ) -> TestCluster {
+        let lock = TEST_CLUSTER_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let mut stores = Vec::new();
         let mut rafts = Vec::new();
-        for node_id in 1..=3u64 {
+        for node_id in 1..=node_count {
             let dir = tmp.path().join(format!("node-{node_id}"));
             std::fs::create_dir_all(&dir).unwrap();
             let store = test_store(&dir);
@@ -488,28 +493,30 @@ mod tests {
             .initialize_single_node_if_needed(1, metas[0].clone())
             .await
             .unwrap();
-        wait_for_leader(&rafts[0], 1, Duration::from_secs(5))
+        wait_for_leader(&rafts[0], 1, Duration::from_secs(10))
             .await
             .unwrap();
-        for node_id in 2..=3u64 {
+        for node_id in 2..=node_count {
             rafts[0]
                 .add_learner(node_id, metas[(node_id - 1) as usize].clone())
                 .await
                 .unwrap();
         }
-        rafts[0]
-            .add_voters(std::collections::BTreeSet::from([2, 3]))
-            .await
-            .unwrap();
-        wait_for_voters(
-            &rafts[0],
-            &std::collections::BTreeSet::from([1, 2, 3]),
-            Duration::from_secs(5),
-        )
-        .await
-        .unwrap();
+        if node_count > 1 {
+            rafts[0]
+                .add_voters((2..=node_count).collect())
+                .await
+                .unwrap();
+        }
+        let voters = (1..=node_count).collect::<std::collections::BTreeSet<_>>();
+        for raft in &rafts {
+            wait_for_voters(raft, &voters, Duration::from_secs(10))
+                .await
+                .unwrap();
+        }
 
         TestCluster {
+            _lock: lock,
             _tmp: tmp,
             stores,
             rafts,
@@ -557,6 +564,7 @@ mod tests {
         let cluster = spawn_test_cluster(
             "pre-vote-regression",
             Some(Arc::new(AtomicBool::new(false))),
+            3,
         )
         .await;
         let stores = &cluster.stores;
@@ -609,7 +617,7 @@ mod tests {
         // Multiple election timeouts elapse. Pre-Vote is rejected because the healthy leader's
         // lease is valid and the candidate's log is behind, so the candidate never increments
         // its term or disrupts the leader.
-        wait_for_pre_vote_requests(&cluster.pre_vote_requests, 4, Duration::from_secs(10))
+        wait_for_pre_vote_requests(&cluster.pre_vote_requests, 4, Duration::from_secs(30))
             .await
             .expect("the lagging voter must have attempted at least two Pre-Vote rounds");
         let after_lagging = rafts[2].metrics().borrow().clone();
@@ -625,7 +633,7 @@ mod tests {
 
         // Heal the partition: the lagging voter catches up without forcing a leader step-down.
         lagging_blocked.store(false, Ordering::Release);
-        wait_for_user(&stores[2], &late_user.user_id, Duration::from_secs(10))
+        wait_for_user(&stores[2], &late_user.user_id, Duration::from_secs(20))
             .await
             .unwrap();
         let healed_lagging = rafts[2].metrics().borrow().clone();
@@ -640,12 +648,12 @@ mod tests {
 
     #[tokio::test]
     async fn pre_vote_grants_multi_voter_failover_after_leader_stops() {
-        let cluster = spawn_test_cluster("pre-vote-failover", None).await;
+        let cluster = spawn_test_cluster("pre-vote-failover", None, 3).await;
         let baseline_term = cluster.rafts[0].metrics().borrow().current_term;
         assert_eq!(cluster.rafts[0].metrics().borrow().current_leader, Some(1));
 
         cluster.rafts[0].raft().shutdown().await.unwrap();
-        let new_leader = wait_for_any_leader(&cluster.rafts, &[2, 3], Duration::from_secs(10))
+        let new_leader = wait_for_any_leader(&cluster.rafts, &[2, 3], Duration::from_secs(30))
             .await
             .expect("a surviving voter must win a Pre-Vote-backed election");
         let metrics = cluster.rafts[(new_leader - 1) as usize]

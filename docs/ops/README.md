@@ -1231,7 +1231,9 @@ Optional Raft election knob:
     leader contact or process start, including stale committed leader votes). `xp-infra audit`
     fails `cluster_leader` when a follower's `leaderless_for_secs` reaches 300 seconds even if
     `leader_api_base_url` still names the stale leader (shorter empty-URL startup transients
-    report `INFO cluster_leader_startup_transient`), and fails `cluster_applied` when local
+    report `INFO cluster_leader_startup_transient`; an older server without the additive
+    `leaderless_for_secs` field also fails when its follower has an empty
+    `leader_api_base_url`), and fails `cluster_applied` when local
     `last_log_index - (last_applied or 0)` exceeds 1000 entries.
 
 Optional inbound IP geo knobs:
@@ -2460,6 +2462,8 @@ Notes:
 - By default, `xp-ops` creates a backup copy at `${XP_DATA_DIR}/raft.bak-<timestamp>`. You can skip
   it with `--no-backup` (not recommended).
 - The backup covers `raft/`, so a wrong membership rewrite can be restored from it.
+- The rewrite preserves the derived snapshot `snapshot_id` slot, so a later 0.9 binary rollback can
+  still validate the existing snapshot payload.
 - After restart, leader election may take up to ~6-12 seconds (WAN-tuned defaults).
 - Do not manually edit Raft membership files and do not try to preserve offline nodes as learners.
 
