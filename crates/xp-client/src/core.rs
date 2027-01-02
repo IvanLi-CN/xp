@@ -64,6 +64,7 @@ pub async fn run(options: CoreOptions) -> Result<()> {
     });
     vlan_manager.notify_network_changed(protector);
     vlan_manager.set_bootstrap_dns(Some(bootstrap_dns), false);
+    vlan_manager.set_proxy_server_nameserver(config.dns.proxy_server_nameserver.clone());
     vlan_manager.set_proxy_dns_policy(
         config.dns.proxy_server_nameserver_policy.clone(),
         config.dns.default_nameserver.clone(),

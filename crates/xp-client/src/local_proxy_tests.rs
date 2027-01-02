@@ -2,6 +2,9 @@ use super::*;
 use crate::config::{ClientConfig, DnsConfig, LimitsConfig, TunConfig, build_routing_snapshot};
 use crate::profile::ResourceProfile;
 use crate::routing::{PolicyTarget, RoutingConfig, RoutingMode};
+use crate::test_support::{
+    NoopProtector, answer_server, echo_origin as echo_server, http_origin, spawn_dns,
+};
 use std::sync::atomic::AtomicUsize;
 
 fn direct_config(rules: Vec<String>, mode: RoutingMode) -> ClientConfig {
@@ -38,40 +41,6 @@ fn direct_config(rules: Vec<String>, mode: RoutingMode) -> ClientConfig {
             ..Default::default()
         },
     }
-}
-
-async fn echo_server() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind echo");
-    let addr = listener.local_addr().expect("echo addr");
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                while let Ok(n) = stream.read(&mut buf).await {
-                    if n == 0 {
-                        break;
-                    }
-                    let _ = stream.write_all(&buf[..n]).await;
-                }
-            });
-        }
-    });
-    addr
-}
-
-async fn http_origin() -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("origin addr");
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut buf = [0u8; 1024];
-            let _ = stream.read(&mut buf).await;
-            let _ = stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npong")
-                .await;
-        }
-    });
-    addr
 }
 
 async fn start_proxy(cfg: &ClientConfig) -> (LocalProxyHandle, Arc<Metrics>) {
@@ -355,58 +324,10 @@ async fn lazy_no_resolve_honors_domain_first_and_flag() {
     assert_eq!(lookups.load(Ordering::SeqCst), 1);
 }
 
-#[derive(Debug)]
-struct NoopProtector;
-
-impl xp_transport::SocketProtector for NoopProtector {
-    #[cfg(unix)]
-    fn protect_fd(&self, _fd: std::os::fd::RawFd, _is_ipv6: bool) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-async fn spawn_mock_a_dns(ip: std::net::Ipv4Addr) -> SocketAddr {
-    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0")
-        .await
-        .expect("bind mock dns");
-    let addr = sock.local_addr().expect("mock dns addr");
-    tokio::spawn(async move {
-        let mut buf = [0u8; 512];
-        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
-            if n < 12 {
-                continue;
-            }
-            let mut pos = 12usize;
-            while pos < n && buf[pos] != 0 {
-                pos += 1 + usize::from(buf[pos]);
-            }
-            if pos + 5 > n {
-                continue;
-            }
-            let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
-            let qend = pos + 5;
-            let mut resp = Vec::with_capacity(qend + 16);
-            resp.extend_from_slice(&buf[..2]);
-            resp.extend_from_slice(&0x8180u16.to_be_bytes());
-            resp.extend_from_slice(&1u16.to_be_bytes());
-            resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
-            resp.extend_from_slice(&0u16.to_be_bytes());
-            resp.extend_from_slice(&0u16.to_be_bytes());
-            resp.extend_from_slice(&buf[12..qend]);
-            if qtype == 1 {
-                resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                resp.extend_from_slice(&ip.octets());
-            }
-            let _ = sock.send_to(&resp, peer).await;
-        }
-    });
-    addr
-}
-
 #[tokio::test]
 async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
     let echo = echo_server().await;
-    let mock_dns = spawn_mock_a_dns(std::net::Ipv4Addr::LOCALHOST).await;
+    let mock_dns = spawn_dns(answer_server("127.0.0.1")).await;
     let protector = NoopProtector;
     // Unreachable TEST-NET-2 IP simulates an overseas GeoDNS result from the tunnel resolver.
     let blackhole: IpAddr = "198.51.100.1".parse().unwrap();
@@ -414,7 +335,7 @@ async fn direct_domain_dial_prefers_bootstrap_dns_over_tunnel_fallback_ip() {
         &Target::new("cn.example", echo.port()),
         Some(blackhole),
         Some(&protector),
-        mock_dns,
+        mock_dns.addr,
     )
     .await
     .expect("must connect via bootstrap DNS loopback instead of blackhole");

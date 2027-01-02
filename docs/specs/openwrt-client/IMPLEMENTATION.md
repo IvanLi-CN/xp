@@ -707,7 +707,7 @@ LAN 转向与 DNS（`lan-e2e`）、三模式路由（`routing-e2e`）、三种�
 
 ### 测试覆盖（本轮实测）
 
-- `cargo test -p xp-client --lib`：381 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
+- `cargo test -p xp-client --lib`：384 passed，覆盖资源档位与上限校验、路由解析/匹配、provider/GeoIP 与策略组健康、订阅规则导入、
   配置校验、store、DNS（含问答匹配、剩余 TTL、LRU 淘汰、Redir-Host Mapping/Fake-IP 与嗅探）、netstack、
   控制面与 daemon 单元，以及升级暂存摘要。
 - `cargo test -p xp-transport`：17 passed（握手顺序改动前为 12）。

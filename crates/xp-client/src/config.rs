@@ -24,6 +24,7 @@ pub use dns_config::{
     DiagnosticsConfig, DnsConfig, DnsEnhancedMode, FakeIpFilterMode, FallbackFilter, SnifferConfig,
     SnifferProtocol, SnifferProtocols,
 };
+pub(crate) use dns_config::{DnsEntryMode, default_fake_ip_range, parse_dns_server};
 
 #[path = "snapshot_build.rs"]
 mod snapshot_build;
@@ -603,87 +604,45 @@ fn collect_config_target_hops<'a>(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum DnsEntryMode {
-    Normal,
-    BootstrapDirect,
-    PureIp,
-}
-
 struct ParsedDnsEntry {
     uses_proxy: bool,
 }
 
 fn parse_dns_entry(field: &str, raw: &str, mode: DnsEntryMode) -> Result<ParsedDnsEntry> {
-    let trimmed = raw.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty(),
-        "{field} contains an empty DNS upstream"
-    );
-    let (base, fragment) = match trimmed.split_once('#') {
-        Some((base, fragment)) => (base.trim(), Some(fragment.trim())),
-        None => (trimmed, None),
-    };
-    anyhow::ensure!(!base.is_empty(), "{field} {raw} has no upstream host");
-    let (scheme, rest) = match base.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
-        None => (None, base),
-    };
-    if let Some(scheme) = scheme.as_deref() {
-        anyhow::ensure!(
-            matches!(scheme, "udp" | "tcp"),
-            "{field} {raw} uses unsupported DNS scheme {scheme}:// (only UDP/TCP supported)"
-        );
-    }
-    let (host, port) =
-        split_host_port(rest).with_context(|| format!("{field} {raw} is not host:port"))?;
-    anyhow::ensure!(port != 0, "{field} {raw} has port 0");
-    let host = host.trim().to_owned();
-    anyhow::ensure!(!host.is_empty(), "{field} {raw} has no host");
-    let ip = host.parse::<IpAddr>().ok();
+    let parsed = parse_dns_server(field, raw)?;
+    let ip = parsed.host.parse::<IpAddr>().ok();
     if let Some(ip) = ip {
         anyhow::ensure!(!ip.is_loopback(), "{field} {raw} is loopback");
     } else {
-        let lower = host.to_ascii_lowercase();
+        let lower = parsed.host.to_ascii_lowercase();
         anyhow::ensure!(
             lower != "localhost" && !lower.ends_with(".localhost"),
             "{field} {raw} is loopback"
         );
     }
-    let mut uses_proxy = false;
-    if let Some(fragment) = fragment {
-        anyhow::ensure!(!fragment.is_empty(), "{field} {raw} has an empty fragment");
-        match fragment {
-            "DIRECT" => {}
-            "RULES" => uses_proxy = true,
-            _ => {
-                uses_proxy = true;
-                anyhow::ensure!(
-                    scheme.as_deref() != Some("udp"),
-                    "{field} {raw} uses udp:// with proxy fragment #{fragment}; \
-                     proxy egress requires tcp://"
-                );
-            }
-        }
-    }
     match mode {
         DnsEntryMode::Normal => {}
         DnsEntryMode::BootstrapDirect => {
             anyhow::ensure!(
-                !uses_proxy,
+                !parsed.uses_proxy,
                 "{field} {raw} must be a direct bootstrap entry (reject #RULES and proxy fragments)"
             );
         }
         DnsEntryMode::PureIp => {
-            anyhow::ensure!(scheme.is_none(), "{field} {raw} must be a bare IP:port");
             anyhow::ensure!(
-                fragment.is_none(),
+                parsed.scheme.is_none(),
+                "{field} {raw} must be a bare IP:port"
+            );
+            anyhow::ensure!(
+                parsed.fragment.is_none(),
                 "{field} {raw} must not carry a fragment"
             );
             anyhow::ensure!(ip.is_some(), "{field} {raw} must be a pure IP:port");
         }
     }
-    Ok(ParsedDnsEntry { uses_proxy })
+    Ok(ParsedDnsEntry {
+        uses_proxy: parsed.uses_proxy,
+    })
 }
 
 pub(crate) fn validate_dns_entry(field: &str, raw: &str, mode: DnsEntryMode) -> Result<()> {

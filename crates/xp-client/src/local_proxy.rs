@@ -4,7 +4,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::routing::{FlowContext, ResolvedTarget};
-use crate::sniff::sniff_local_prefix;
+use crate::sniff::{SniffReadOutcome, sniff_stream_prefix};
 use crate::vlan::tcp_dial::VlanDirectDialer;
 use anyhow::{Context, Result, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -383,41 +383,20 @@ async fn handle_socks5(
     if should_sniff_target(&resolver, peer, &target) {
         // The client waits for the SOCKS5 success reply before sending its TLS/HTTP prefix,
         // so sniffing requires acknowledging the tunnel before the final route decision.
-        stream.write_all(&socks5_reply(0x00)).await?;
-        let dest_ip = match &target {
-            RequestTarget::Ip(ip, _) => Some(*ip),
-            RequestTarget::Domain(_, _) => None,
-        };
-        let mapped_domain =
-            dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
-        let Some((prefix, sniffed)) = sniff_local_prefix(
-            &mut stream,
-            &resolver,
-            target.port(),
-            dest_ip,
-            mapped_domain.as_deref(),
-            Vec::new(),
-        )
-        .await
-        else {
-            return Ok(());
-        };
-        let Some(upstream) = open_routed(
+        return sniff_and_relay(
+            stream,
             &target,
             peer,
             "SOCKS5",
+            &socks5_reply(0x00),
             &dispatcher,
             &resolver,
             &metrics,
             &vlan_cidrs,
             &vlan_dialer,
-            sniffed,
+            Vec::new(),
         )
-        .await
-        else {
-            return Ok(());
-        };
-        return relay_counted_with_prefix(stream, upstream, &prefix, &metrics).await;
+        .await;
     }
     let Some(mut upstream) = open_routed(
         &target,
@@ -515,43 +494,20 @@ async fn handle_http(
         let target = RequestTarget::from_host_port(&host, port);
         if should_sniff_target(&resolver, peer, &target) {
             // CONNECT must complete before the client sends the prefix needed for sniffing.
-            stream
-                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-                .await?;
-            let dest_ip = match &target {
-                RequestTarget::Ip(ip, _) => Some(*ip),
-                RequestTarget::Domain(_, _) => None,
-            };
-            let mapped_domain =
-                dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
-            let Some((prefix, sniffed)) = sniff_local_prefix(
-                &mut stream,
-                &resolver,
-                port,
-                dest_ip,
-                mapped_domain.as_deref(),
-                leftover,
-            )
-            .await
-            else {
-                return Ok(());
-            };
-            let Some(upstream) = open_routed(
+            return sniff_and_relay(
+                stream,
                 &target,
                 peer,
                 "HTTP",
+                b"HTTP/1.1 200 Connection Established\r\n\r\n",
                 &dispatcher,
                 &resolver,
                 &metrics,
                 &vlan_cidrs,
                 &vlan_dialer,
-                sniffed,
+                leftover,
             )
-            .await
-            else {
-                return Ok(());
-            };
-            return relay_counted_with_prefix(stream, upstream, &prefix, &metrics).await;
+            .await;
         }
         let Some(upstream) = open_routed(
             &target,
@@ -732,8 +688,67 @@ fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTa
     let RequestTarget::Ip(ip, port) = target else {
         return false;
     };
-    resolver.should_sniff(Some(peer.ip()), Some(*ip), *port)
-        && !resolver.sniff_failure_skipped(&ip.to_string())
+    if !resolver.should_sniff(Some(peer.ip()), Some(*ip), *port) {
+        return false;
+    }
+    let key = resolver
+        .domain_for(*ip)
+        .or_else(|| resolver.fake_domain(*ip))
+        .unwrap_or_else(|| ip.to_string());
+    !resolver.sniff_failure_skipped(&key)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sniff_and_relay(
+    mut stream: TcpStream,
+    target: &RequestTarget,
+    peer: SocketAddr,
+    inbound: &str,
+    ack: &[u8],
+    dispatcher: &Arc<Dispatcher>,
+    resolver: &Arc<Resolver>,
+    metrics: &Metrics,
+    vlan_cidrs: &VlanPriorityCidrs,
+    vlan_dialer: &VlanDialerSlot,
+    prefix: Vec<u8>,
+) -> io::Result<()> {
+    stream.write_all(ack).await?;
+    let dest_ip = match target {
+        RequestTarget::Ip(ip, _) => Some(*ip),
+        RequestTarget::Domain(_, _) => None,
+    };
+    let mapped_domain =
+        dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
+    let key_fallback = dest_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    let SniffReadOutcome::Ready(prefix, sniffed) = sniff_stream_prefix(
+        &mut stream,
+        resolver,
+        target.port(),
+        dest_ip,
+        mapped_domain.as_deref(),
+        &key_fallback,
+        prefix,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    let Some(upstream) = open_routed(
+        target,
+        peer,
+        inbound,
+        dispatcher,
+        resolver,
+        metrics,
+        vlan_cidrs,
+        vlan_dialer,
+        sniffed,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+    relay_counted_with_prefix(stream, upstream, &prefix, metrics).await
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -63,7 +63,7 @@ fn default_default_nameserver() -> Vec<String> {
     vec!["223.5.5.5:53".into(), "119.29.29.29:53".into()]
 }
 
-fn default_fake_ip_range() -> String {
+pub(crate) fn default_fake_ip_range() -> String {
     "198.18.0.1/16".into()
 }
 
@@ -169,6 +169,16 @@ where
     Ok(raw.into_vec())
 }
 
+fn deserialize_opt_string_or_vec<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<StringOrVec>::deserialize(deserializer)?;
+    Ok(raw.map(StringOrVec::into_vec))
+}
+
 fn deserialize_opt_nameserver_map<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<BTreeMap<String, Vec<String>>>, D::Error>
@@ -188,21 +198,27 @@ where
 struct RawDnsConfig {
     enable: Option<bool>,
     enhanced_mode: Option<DnsEnhancedMode>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     nameserver: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     fallback: Option<Vec<String>>,
     fallback_filter: Option<FallbackFilter>,
     fallback_lazy_query: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_opt_nameserver_map")]
     nameserver_policy: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     default_nameserver: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     proxy_server_nameserver: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_opt_nameserver_map")]
     proxy_server_nameserver_policy: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     direct_nameserver: Option<Vec<String>>,
     direct_nameserver_follow_policy: Option<bool>,
     respect_rules: Option<bool>,
     fake_ip_range: Option<String>,
     fake_ip_ttl: Option<u32>,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_vec")]
     fake_ip_filter: Option<Vec<String>>,
     fake_ip_filter_mode: Option<FakeIpFilterMode>,
     fake_ip_disable_mapping: Option<bool>,
@@ -328,7 +344,7 @@ impl DnsConfig {
         self.nameserver
             .first()
             .cloned()
-            .unwrap_or_else(|| "223.5.5.5:53".into())
+            .unwrap_or_else(|| default_nameserver().into_iter().next().unwrap_or_default())
     }
 
     /// Human-readable bootstrap nameserver for status views.
@@ -338,7 +354,7 @@ impl DnsConfig {
             .or_else(|| self.direct_nameserver.first())
             .or_else(|| self.default_nameserver.first())
             .cloned()
-            .unwrap_or_else(|| "223.5.5.5:53".into())
+            .unwrap_or_else(|| default_nameserver().into_iter().next().unwrap_or_default())
     }
 
     /// Returns the DNS endpoint used for direct/protected bootstrap lookups.
@@ -359,17 +375,96 @@ impl DnsConfig {
 }
 
 fn parse_plain_socket_addr(raw: &str) -> Result<SocketAddr> {
-    let trimmed = raw.trim().to_ascii_lowercase();
-    let base = trimmed.split('#').next().unwrap_or("").trim();
-    let base = base
-        .strip_prefix("udp://")
-        .or_else(|| base.strip_prefix("tcp://"))
-        .unwrap_or(base);
-    let addr = base
-        .parse::<SocketAddr>()
+    let parsed = parse_dns_server("dns", raw)?;
+    let ip = parsed
+        .host
+        .parse::<IpAddr>()
         .with_context(|| format!("DNS upstream {raw} is not IP:port"))?;
-    anyhow::ensure!(addr.port() != 0, "DNS upstream {raw} port is 0");
-    Ok(addr)
+    Ok(SocketAddr::new(ip, parsed.port))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DnsEntryMode {
+    Normal,
+    BootstrapDirect,
+    PureIp,
+}
+
+pub(crate) struct ParsedDnsServer {
+    pub host: String,
+    pub port: u16,
+    pub scheme: Option<String>,
+    pub fragment: Option<String>,
+    pub tcp_only: bool,
+    pub uses_proxy: bool,
+}
+
+/// Parses the shared DNS upstream syntax used by config validation and resolver roles.
+pub(crate) fn parse_dns_server(field: &str, raw: &str) -> Result<ParsedDnsServer> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "{field} contains an empty DNS upstream"
+    );
+    let (base, fragment) = match trimmed.split_once('#') {
+        Some((base, fragment)) => (base.trim(), Some(fragment.trim())),
+        None => (trimmed, None),
+    };
+    anyhow::ensure!(!base.is_empty(), "{field} {raw} has no upstream host");
+    let (scheme, rest) = match base.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
+        None => (None, base),
+    };
+    if let Some(scheme) = scheme.as_deref() {
+        anyhow::ensure!(
+            matches!(scheme, "udp" | "tcp"),
+            "{field} {raw} uses unsupported DNS scheme {scheme}:// (only UDP/TCP supported)"
+        );
+    }
+    let (host, port) =
+        split_server_host_port(rest).with_context(|| format!("{field} {raw} is not host:port"))?;
+    anyhow::ensure!(port != 0, "{field} {raw} has port 0");
+    let host = host.trim().to_owned();
+    anyhow::ensure!(!host.is_empty(), "{field} {raw} has no host");
+    let mut uses_proxy = false;
+    if let Some(fragment) = fragment {
+        anyhow::ensure!(!fragment.is_empty(), "{field} {raw} has an empty fragment");
+        match fragment {
+            "DIRECT" => {}
+            "RULES" => uses_proxy = true,
+            _ => {
+                uses_proxy = true;
+                anyhow::ensure!(
+                    scheme.as_deref() != Some("udp"),
+                    "{field} {raw} uses udp:// with proxy fragment #{fragment}; \
+                     proxy egress requires tcp://"
+                );
+            }
+        }
+    }
+    let tcp_only = scheme.as_deref() == Some("tcp") || uses_proxy;
+    Ok(ParsedDnsServer {
+        host,
+        port,
+        scheme,
+        fragment: fragment.map(str::to_owned),
+        tcp_only,
+        uses_proxy,
+    })
+}
+
+fn split_server_host_port(address: &str) -> Option<(String, u16)> {
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        (host, tail.strip_prefix(':')?)
+    } else {
+        address.rsplit_once(':')?
+    };
+    let port: u16 = port.parse().ok()?;
+    if port == 0 || host.trim().is_empty() {
+        return None;
+    }
+    Some((host.trim().to_owned(), port))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

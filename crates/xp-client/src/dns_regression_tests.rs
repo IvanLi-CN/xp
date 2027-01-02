@@ -1,9 +1,5 @@
 //! DNS failover, fallback-filter, and sniffed rule-host regressions.
 
-use super::dns_integration_tests::{
-    MockReply, a_query, answer_server, config_with, dispatcher_for, echo_origin, first_ip,
-    resolver_for, spawn_dns,
-};
 use crate::config::{DnsConfig, DnsEnhancedMode, FallbackFilter, SnifferConfig};
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
@@ -13,6 +9,10 @@ use crate::local_proxy;
 use crate::metrics::Metrics;
 use crate::profile::ResourceProfile;
 use crate::routing::{FlowContext, ResolvedTarget};
+use crate::test_support::{
+    MockReply, a_query, answer_server, config_with, dispatcher_for, echo_origin, first_ip,
+    resolver_for, spawn_dns,
+};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::sync::Arc;

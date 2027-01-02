@@ -56,3 +56,5 @@ mod dns_integration_tests;
 mod dns_regression_tests;
 #[cfg(test)]
 mod e2e_client_tests;
+#[cfg(test)]
+mod test_support;

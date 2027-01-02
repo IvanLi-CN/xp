@@ -516,37 +516,17 @@ async fn resolve_vlan_upstream(
     if host.parse::<std::net::IpAddr>().is_ok() {
         return fallback;
     }
-    let (mut candidates, defaults) = {
+    let (policy, entries, defaults) = {
         let st = state.lock().expect("vlan state");
-        let mut candidates = st
-            .proxy_dns_policy
-            .iter()
-            .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, &host))
-            .map(|(_, servers)| servers.clone())
-            .unwrap_or_default();
-        candidates.extend(st.proxy_server_nameserver.iter().cloned());
-        (candidates, st.default_nameserver.clone())
+        (
+            st.proxy_dns_policy.clone(),
+            st.proxy_server_nameserver.clone(),
+            st.default_nameserver.clone(),
+        )
     };
-    for raw in candidates.drain(..) {
-        let Some(server) = crate::dns_plan::parse_server(&raw) else {
-            continue;
-        };
-        if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
-            return SocketAddr::new(ip, server.port);
-        }
-        for bootstrap in &defaults {
-            let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
-                continue;
-            };
-            if let Ok(addresses) =
-                crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
-                && let Some(ip) = addresses.first()
-            {
-                return SocketAddr::new(*ip, server.port);
-            }
-        }
-    }
-    fallback
+    crate::dns_upstream::resolve_policy_or_entries(&policy, &host, &entries, &defaults, protector)
+        .await
+        .unwrap_or(fallback)
 }
 
 async fn run_vlan_supervisor<P: PacketIo + Send + 'static>(mut args: SupervisorArgs<P>) {

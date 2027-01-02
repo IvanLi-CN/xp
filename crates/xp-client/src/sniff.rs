@@ -120,7 +120,6 @@ impl Sniffer {
         &self,
         host: Option<&str>,
         dest_is_ip: bool,
-        has_mapping: bool,
         sniffed: Option<(&str, &str)>,
     ) -> bool {
         let sniffed_domain = sniffed.map(|(domain, _)| domain);
@@ -134,24 +133,13 @@ impl Sniffer {
                 _ => None,
             })
             .unwrap_or(self.config.override_destination);
-        if host.is_none() {
-            if self.config.parse_pure_ip && dest_is_ip {
-                return protocol_override;
-            }
-            if self.config.force_dns_mapping && has_mapping {
-                return true;
-            }
-            return false;
-        }
         if let Some(host) = host {
-            if self.force_domain(host) {
+            if self.force_domain(host) || self.config.force_dns_mapping {
                 return true;
             }
-            if self.config.force_dns_mapping && has_mapping {
-                return true;
-            }
+            return protocol_override;
         }
-        protocol_override
+        self.config.parse_pure_ip && dest_is_ip && protocol_override
     }
 
     pub(crate) fn failure_skipped(&self, key: &str) -> bool {
@@ -637,52 +625,76 @@ fn static_name(index: usize) -> Option<&'static str> {
     NAMES.get(index).copied().filter(|name| !name.is_empty())
 }
 
-/// Reads the bounded TCP prefix needed for protocol sniffing and returns `None` only when the
-/// client closed the connection or the read failed. A slow client after the proxy acknowledgement
-/// keeps its tunnel: the timeout stops sniffing without recording a protocol failure.
-pub(crate) async fn sniff_local_prefix(
-    stream: &mut TcpStream,
+pub(crate) type SniffedHost = (String, bool, Option<&'static str>);
+
+pub(crate) enum SniffReadOutcome {
+    Ready(Vec<u8>, Option<SniffedHost>),
+    Closed,
+    ReadError(std::io::Error),
+}
+
+/// Read side shared by TUN and local proxy sniffing.
+pub(crate) trait SniffIo {
+    async fn sniff_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize>;
+}
+
+impl SniffIo for TcpStream {
+    async fn sniff_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        AsyncReadExt::read(self, buf).await
+    }
+}
+
+impl SniffIo for crate::netstack::StackStream {
+    async fn sniff_read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        crate::netstack::StackStream::read(self, buf).await
+    }
+}
+
+/// Reads the bounded prefix needed for protocol sniffing. A slow client keeps its tunnel:
+/// timeout stops sniffing without recording a protocol failure. Closed and read errors are
+/// returned separately so TUN can propagate the original I/O error.
+pub(crate) async fn sniff_stream_prefix<S: SniffIo>(
+    stream: &mut S,
     resolver: &Resolver,
     port: u16,
     dest_ip: Option<IpAddr>,
     domain: Option<&str>,
+    key_fallback: &str,
     mut prefix: Vec<u8>,
-) -> Option<(Vec<u8>, Option<(String, bool, Option<&'static str>)>)> {
+) -> SniffReadOutcome {
     let key = domain
         .map(str::to_owned)
         .or_else(|| dest_ip.map(|ip| ip.to_string()))
-        .unwrap_or_default();
+        .filter(|key| !key.is_empty())
+        .unwrap_or_else(|| key_fallback.to_owned());
     let mut buffer = [0u8; 4096];
     loop {
         let outcome = resolver.sniff_prefix(port, &prefix);
         if let Some(host) = outcome.domain {
             if resolver.sniff_skip_domain(&host) {
-                return Some((prefix, None));
+                return SniffReadOutcome::Ready(prefix, None);
             }
             let source = outcome.source.unwrap_or("");
             let override_dest = resolver.sniff_should_override(
                 domain,
                 dest_ip.is_some(),
-                domain.is_some(),
                 Some((host.as_str(), source)),
             );
-            return Some((prefix, Some((host, override_dest, outcome.source))));
+            return SniffReadOutcome::Ready(prefix, Some((host, override_dest, outcome.source)));
         }
         if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
-            let read =
-                match tokio::time::timeout(SNIFF_READ_TIMEOUT, stream.read(&mut buffer)).await {
-                    Ok(Ok(read)) => read,
-                    Ok(Err(_)) => return None,
-                    Err(_) => return Some((prefix, None)),
-                };
-            if read == 0 {
-                return None;
+            match tokio::time::timeout(SNIFF_READ_TIMEOUT, stream.sniff_read(&mut buffer)).await {
+                Ok(Ok(0)) => return SniffReadOutcome::Closed,
+                Ok(Ok(read)) => {
+                    prefix.extend_from_slice(&buffer[..read]);
+                    continue;
+                }
+                Ok(Err(error)) => return SniffReadOutcome::ReadError(error),
+                Err(_) => return SniffReadOutcome::Ready(prefix, None),
             }
-            prefix.extend_from_slice(&buffer[..read]);
-            continue;
         }
         resolver.record_sniff_failure(&key);
-        return Some((prefix, None));
+        return SniffReadOutcome::Ready(prefix, None);
     }
 }
 
@@ -827,9 +839,9 @@ mod tests {
         config.skip_src_address = vec!["192.0.2.1".into()];
         config.skip_dst_address = vec!["198.51.100.0/24".into()];
         let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
-        assert!(!sniffer.should_override(None, true, false, None));
-        assert!(!sniffer.should_override(Some("plain.example"), true, false, None));
-        assert!(sniffer.should_override(Some("forced.example"), true, false, None));
+        assert!(!sniffer.should_override(None, true, None));
+        assert!(!sniffer.should_override(Some("plain.example"), true, None));
+        assert!(sniffer.should_override(Some("forced.example"), true, None));
         assert!(sniffer.should_sniff(None, None, 443));
         assert!(!sniffer.should_sniff(None, None, 8443));
         assert!(!sniffer.should_sniff(Some("192.0.2.1".parse().unwrap()), None, 443));
@@ -844,11 +856,12 @@ mod tests {
         };
         mapping.force_domain.clear();
         let sniffer = Sniffer::new(mapping, crate::profile::ResourceProfile::Soft);
-        assert!(sniffer.should_override(Some("mapped.example"), true, true, None));
+        assert!(sniffer.should_override(Some("mapped.example"), true, None));
 
         let mut protocol = SnifferConfig {
             enable: true,
             override_destination: true,
+            force_dns_mapping: false,
             ..SnifferConfig::default()
         };
         protocol.sniff.tls.override_destination = Some(false);
@@ -857,16 +870,14 @@ mod tests {
         assert!(!sniffer.should_override(
             Some("plain.example"),
             true,
-            false,
             Some(("plain.example", "tls")),
         ));
         assert!(sniffer.should_override(
             Some("plain.example"),
             true,
-            false,
             Some(("plain.example", "http")),
         ));
-        assert!(sniffer.should_override(None, true, false, Some(("forced-sniff.example", "tls")),));
+        assert!(sniffer.should_override(None, true, Some(("forced-sniff.example", "tls")),));
     }
 
     #[test]
@@ -878,11 +889,11 @@ mod tests {
             ..SnifferConfig::default()
         };
         let sniffer = Sniffer::new(config.clone(), crate::profile::ResourceProfile::Soft);
-        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "tls")),));
-        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "http")),));
+        assert!(!sniffer.should_override(None, true, Some(("pure.example", "tls")),));
+        assert!(!sniffer.should_override(None, true, Some(("pure.example", "http")),));
         config.sniff.tls.override_destination = Some(true);
         let sniffer = Sniffer::new(config, crate::profile::ResourceProfile::Soft);
-        assert!(sniffer.should_override(None, true, false, Some(("pure.example", "tls")),));
-        assert!(!sniffer.should_override(None, true, false, Some(("pure.example", "http")),));
+        assert!(sniffer.should_override(None, true, Some(("pure.example", "tls")),));
+        assert!(!sniffer.should_override(None, true, Some(("pure.example", "http")),));
     }
 }

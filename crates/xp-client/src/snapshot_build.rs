@@ -275,18 +275,8 @@ pub(crate) async fn resolve_address_protected(
     address: &str,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    let upstream = config
-        .dns
-        .effective_bootstrap_addr()
-        .ok()
-        .or_else(|| {
-            config
-                .dns
-                .default_nameserver
-                .iter()
-                .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-        })
-        .context("no usable DNS bootstrap address configured")?;
+    let upstream =
+        fallback_bootstrap_addr(config).context("no usable DNS bootstrap address configured")?;
     let allow_system =
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
     resolve_proxy_address_protected(config, address, upstream, protector, allow_system).await
@@ -298,21 +288,28 @@ async fn proxy_server_upstream_for_host(
     fallback: SocketAddr,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    if let Some((_, servers)) = config
-        .dns
-        .proxy_server_nameserver_policy
-        .iter()
-        .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, host))
-        && let Some(address) = resolve_server_entries(config, servers, protector).await
-    {
-        return Ok(address);
-    }
-    if let Some(address) =
-        resolve_server_entries(config, &config.dns.proxy_server_nameserver, protector).await
+    if let Some(address) = crate::dns_upstream::resolve_policy_or_entries(
+        &config.dns.proxy_server_nameserver_policy,
+        host,
+        &config.dns.proxy_server_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
     {
         return Ok(address);
     }
     Ok(fallback)
+}
+
+fn fallback_bootstrap_addr(config: &ClientConfig) -> Option<SocketAddr> {
+    config.dns.effective_bootstrap_addr().ok().or_else(|| {
+        config
+            .dns
+            .default_nameserver
+            .iter()
+            .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+    })
 }
 
 async fn resolve_proxy_address_protected(
@@ -497,57 +494,29 @@ fn expand_dialer_dependencies(
     }
 }
 
-async fn resolve_server_entries(
-    config: &ClientConfig,
-    entries: &[String],
-    protector: Option<&dyn SocketProtector>,
-) -> Option<SocketAddr> {
-    for raw in entries {
-        let Some(server) = crate::dns_plan::parse_server(raw) else {
-            continue;
-        };
-        if let Ok(ip) = server.host.parse::<std::net::IpAddr>() {
-            return Some(SocketAddr::new(ip, server.port));
-        }
-        for bootstrap in &config.dns.default_nameserver {
-            let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
-                continue;
-            };
-            if let Ok(addresses) =
-                crate::dns::resolve_host_protected(&server.host, bootstrap, protector).await
-                && let Some(ip) = addresses.first()
-            {
-                return Some(SocketAddr::new(*ip, server.port));
-            }
-        }
-    }
-    None
-}
-
 async fn resolve_bootstrap_addr(
     config: &ClientConfig,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    if let Some(address) =
-        resolve_server_entries(config, &config.dns.proxy_server_nameserver, protector).await
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.proxy_server_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
     {
         return Ok(address);
     }
-    if let Some(address) = resolve_server_entries(config, &config.dns.nameserver, protector).await {
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
+    {
         return Ok(address);
     }
-    config
-        .dns
-        .effective_bootstrap_addr()
-        .ok()
-        .or_else(|| {
-            config
-                .dns
-                .default_nameserver
-                .iter()
-                .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-        })
-        .context("no usable DNS bootstrap address configured")
+    fallback_bootstrap_addr(config).context("no usable DNS bootstrap address configured")
 }
 
 async fn direct_dns_upstream(
@@ -555,17 +524,16 @@ async fn direct_dns_upstream(
     fallback: SocketAddr,
     protector: Option<&dyn SocketProtector>,
 ) -> Result<SocketAddr> {
-    if let Some(address) =
-        resolve_server_entries(config, &config.dns.direct_nameserver, protector).await
+    if let Some(address) = crate::dns_upstream::resolve_server_entries(
+        &config.dns.direct_nameserver,
+        &config.dns.default_nameserver,
+        protector,
+    )
+    .await
     {
         return Ok(address);
     }
-    Ok(config
-        .dns
-        .default_nameserver
-        .iter()
-        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-        .unwrap_or(fallback))
+    Ok(fallback_bootstrap_addr(config).unwrap_or(fallback))
 }
 
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].

@@ -54,6 +54,24 @@ fn new_dns_fields_override_legacy_migration() {
 }
 
 #[test]
+fn dns_lists_accept_single_strings_and_scheme_case() {
+    let cfg = config_from_dns(serde_json::json!({
+        "nameserver": "UDP://1.1.1.1:53",
+        "fallback": "8.8.8.8:53",
+        "default-nameserver": "223.5.5.5:53",
+        "fake-ip-filter": "+.example.com"
+    }));
+    assert_eq!(cfg.dns.nameserver, vec!["UDP://1.1.1.1:53"]);
+    assert_eq!(cfg.dns.fallback, vec!["8.8.8.8:53"]);
+    assert_eq!(cfg.dns.default_nameserver, vec!["223.5.5.5:53"]);
+    assert_eq!(cfg.dns.fake_ip_filter, vec!["+.example.com"]);
+    assert_eq!(
+        cfg.dns.effective_bootstrap_addr().expect("bootstrap"),
+        "1.1.1.1:53".parse().unwrap()
+    );
+}
+
+#[test]
 fn dns_validation_rejects_unsupported_and_unsafe_upstreams() {
     let cases = [
         (

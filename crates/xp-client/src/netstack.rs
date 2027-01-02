@@ -14,6 +14,7 @@ use crate::metrics::Metrics;
 use crate::netstack_device::{QueueDevice, Ring, sniff_tcp};
 use crate::packet_io::PacketIo;
 use crate::routing::{FlowContext, ResolvedTarget};
+use crate::sniff::{SniffReadOutcome, sniff_stream_prefix};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::socket::{tcp, udp};
@@ -658,7 +659,7 @@ impl Netstack {
 
 #[allow(clippy::too_many_arguments)]
 async fn pump_flow(
-    stream: StackStream,
+    mut stream: StackStream,
     dispatcher: Arc<Dispatcher>,
     target: Target,
     domain: Option<String>,
@@ -706,43 +707,27 @@ async fn pump_flow(
     let mut sniff_override = false;
     let mut sniff_source: Option<&'static str> = None;
     if sniff_planned {
-        let mut failed = false;
-        loop {
-            let outcome = resolver.sniff_prefix(target.port, &prefix);
-            if let Some(host) = outcome.domain {
-                if !resolver.sniff_skip_domain(&host) {
-                    let source = outcome.source.unwrap_or("");
-                    sniff_override = resolver.sniff_should_override(
-                        domain.as_deref(),
-                        dest_ip.is_some(),
-                        domain.is_some(),
-                        Some((host.as_str(), source)),
-                    );
+        match sniff_stream_prefix(
+            &mut stream,
+            &resolver,
+            target.port,
+            dest_ip,
+            domain.as_deref(),
+            &target.host,
+            prefix,
+        )
+        .await
+        {
+            SniffReadOutcome::Ready(returned, sniffed) => {
+                prefix = returned;
+                if let Some((host, override_dest, source)) = sniffed {
                     sniff_host = Some(host);
-                    sniff_source = outcome.source;
-                }
-                break;
-            }
-            if outcome.need_more && prefix.len() < resolver.sniff_buffer_bytes() {
-                let mut more = [0u8; COPY_CHUNK];
-                match tokio::time::timeout(crate::sniff::SNIFF_READ_TIMEOUT, stream.read(&mut more))
-                    .await
-                {
-                    Ok(Ok(0)) => return Ok(()),
-                    Ok(Ok(n)) => {
-                        prefix.extend_from_slice(&more[..n]);
-                        continue;
-                    }
-                    Ok(Err(error)) => return Err(error),
-                    // A slow client must not count as a sniff failure or lose its connection.
-                    Err(_) => break,
+                    sniff_override = override_dest;
+                    sniff_source = source;
                 }
             }
-            failed = !outcome.need_more || prefix.len() >= resolver.sniff_buffer_bytes();
-            break;
-        }
-        if sniff_host.is_none() && failed {
-            resolver.record_sniff_failure(&sniff_key);
+            SniffReadOutcome::Closed => return Ok(()),
+            SniffReadOutcome::ReadError(error) => return Err(error),
         }
     }
     if fake && domain.is_none() && sniff_host.is_none() {

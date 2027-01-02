@@ -1,7 +1,7 @@
 //! Local DNS responder (ADR 0062). Bounded cache, resolver roles, enhanced modes, and
 //! IP-to-domain mapping.
 
-use crate::config::{DiagnosticsConfig, DnsConfig, DnsEnhancedMode, SnifferConfig};
+use crate::config::{ClientConfig, DiagnosticsConfig, DnsConfig, DnsEnhancedMode, SnifferConfig};
 use crate::dispatch::Dispatcher;
 use crate::dns_codec::*;
 pub(crate) use crate::dns_codec::{STREAM_LIMIT, UDP_LIMIT};
@@ -54,6 +54,23 @@ pub struct Resolver {
 struct CacheEntry {
     addresses: Vec<IpAddr>,
     expires: Instant,
+}
+
+/// Last applied DNS, GeoIP and sniffer inputs, shared by core and runtime activation.
+pub(crate) struct NetworkConfig {
+    pub(crate) dns: DnsConfig,
+    pub(crate) geoip: BTreeMap<String, Vec<String>>,
+    pub(crate) sniffer: SnifferConfig,
+}
+
+impl NetworkConfig {
+    pub(crate) fn from_config(config: &ClientConfig) -> Self {
+        Self {
+            dns: config.dns.clone(),
+            geoip: config.routing.geoip.clone(),
+            sniffer: config.sniffer.clone(),
+        }
+    }
 }
 
 /// Retires one in-flight group on drop, so a cancelled or panicking leader cannot leave its
@@ -172,6 +189,35 @@ impl Resolver {
             .store(diagnostics.flow_decisions, Ordering::Relaxed);
     }
 
+    /// Applies DNS, GeoIP, sniffer and diagnostics changes once for every activation path.
+    /// Returns whether the DNS plan changed so callers can report the cleared state.
+    pub(crate) fn apply_network_config(
+        &self,
+        active: &Mutex<Option<NetworkConfig>>,
+        config: &ClientConfig,
+        profile: ResourceProfile,
+    ) -> bool {
+        let next = NetworkConfig::from_config(config);
+        let mut active = active.lock().expect("network");
+        let dns_changed = active
+            .as_ref()
+            .is_none_or(|previous| previous.dns != next.dns || previous.geoip != next.geoip);
+        let sniffer_changed = active
+            .as_ref()
+            .is_none_or(|previous| previous.sniffer != next.sniffer);
+        if dns_changed {
+            self.reload(&next.dns, &next.geoip, profile);
+        }
+        if sniffer_changed {
+            self.reload_sniffer(&next.sniffer, profile);
+        }
+        self.reload_diagnostics(&config.diagnostics);
+        if dns_changed || sniffer_changed {
+            *active = Some(next);
+        }
+        dns_changed
+    }
+
     pub fn flow_decisions_enabled(&self) -> bool {
         self.flow_decisions.load(Ordering::Relaxed)
     }
@@ -188,12 +234,11 @@ impl Resolver {
         &self,
         host: Option<&str>,
         dest_is_ip: bool,
-        has_mapping: bool,
         sniffed: Option<(&str, &str)>,
     ) -> bool {
         self.sniffer
             .load()
-            .should_override(host, dest_is_ip, has_mapping, sniffed)
+            .should_override(host, dest_is_ip, sniffed)
     }
 
     pub fn sniff_buffer_bytes(&self) -> usize {
@@ -421,23 +466,9 @@ impl Resolver {
                 return Some(build_response(query, &parsed, &[], 60, limit));
             }
             if fake_eligible
-                && let Some(ip) = self
-                    .fake
-                    .lock()
-                    .expect("fake-ip pool")
-                    .allocate(&parsed.name)
+                && let Some(response) = self.allocate_fake_response(&plan, query, &parsed, limit)
             {
-                let address = IpAddr::V4(ip);
-                if !plan.fake_ip_disable_mapping {
-                    self.domains.record(&parsed.name, &[address]);
-                }
-                return Some(build_response(
-                    query,
-                    &parsed,
-                    &[address],
-                    plan.fake_ip_ttl,
-                    limit,
-                ));
+                return Some(response);
             }
         }
         let key = (parsed.name.clone(), parsed.qtype);
@@ -552,6 +583,31 @@ impl Resolver {
         cache.put((name.to_owned(), qtype), CacheEntry { addresses, expires });
     }
 
+    fn allocate_fake_response(
+        &self,
+        plan: &DnsPlan,
+        query: &[u8],
+        parsed: &Query,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
+        let ip = self
+            .fake
+            .lock()
+            .expect("fake-ip pool")
+            .allocate(&parsed.name)?;
+        let address = IpAddr::V4(ip);
+        if !plan.fake_ip_disable_mapping {
+            self.domains.record(&parsed.name, &[address]);
+        }
+        Some(build_response(
+            query,
+            parsed,
+            &[address],
+            plan.fake_ip_ttl,
+            limit,
+        ))
+    }
+
     async fn fetch(
         &self,
         query: &[u8],
@@ -564,17 +620,9 @@ impl Resolver {
         if plan.mode == DnsEnhancedMode::FakeIp
             && parsed.qtype == TYPE_A
             && plan.should_use_fake(&parsed.name)
-            && let Some(ip) = self
-                .fake
-                .lock()
-                .expect("fake-ip pool")
-                .allocate(&parsed.name)
+            && let Some(response) = self.allocate_fake_response(&plan, query, parsed, limit)
         {
-            let address = IpAddr::V4(ip);
-            if !plan.fake_ip_disable_mapping {
-                self.domains.record(&parsed.name, &[address]);
-            }
-            return build_response(query, parsed, &[address], plan.fake_ip_ttl, limit);
+            return response;
         }
         let upstream = self
             .resolve_upstream(query, parsed, dispatcher, Arc::clone(&plan))
@@ -636,20 +684,17 @@ impl Resolver {
         dispatcher: &Arc<Dispatcher>,
         plan: Arc<DnsPlan>,
     ) -> io::Result<Vec<u8>> {
-        let policy_hit = plan.policy_for(&parsed.name).is_some();
-        let main = plan
-            .policy_for(&parsed.name)
-            .unwrap_or(&plan.nameserver)
-            .clone();
+        let policy = plan.policy_for(&parsed.name);
+        let policy_hit = policy.is_some();
+        let main = policy.unwrap_or(&plan.nameserver);
         if parsed.qtype != TYPE_A && parsed.qtype != TYPE_AAAA {
-            return query_servers(&main, query, dispatcher, plan).await;
+            return query_servers(main, query, dispatcher, Arc::clone(&plan)).await;
         }
         if policy_hit || plan.fallback.is_empty() {
-            return query_servers(&main, query, dispatcher, plan).await;
+            return query_servers(main, query, dispatcher, Arc::clone(&plan)).await;
         }
         if plan.domain_fallback(&parsed.name) {
-            let fallback = plan.fallback.clone();
-            return query_servers(&fallback, query, dispatcher, plan).await;
+            return query_servers(&plan.fallback, query, dispatcher, Arc::clone(&plan)).await;
         }
         let accepted = |response: &[u8]| {
             parse_answers(response, parsed.qtype)
@@ -659,20 +704,22 @@ impl Resolver {
                 .unwrap_or(false)
         };
         if plan.fallback_lazy_query {
-            let main_result = query_servers(&main, query, dispatcher, Arc::clone(&plan)).await;
+            let main_result = query_servers(main, query, dispatcher, Arc::clone(&plan)).await;
             if let Ok(response) = &main_result
                 && accepted(response)
             {
                 return Ok(response.clone());
             }
-            let fallback = plan.fallback.clone();
-            return query_servers(&fallback, query, dispatcher, plan).await;
+            return query_servers(&plan.fallback, query, dispatcher, Arc::clone(&plan)).await;
         }
+        let main_servers = main.clone();
         let mut main_task = {
             let query = query.to_vec();
             let dispatcher = Arc::clone(dispatcher);
             let plan = Arc::clone(&plan);
-            tokio::spawn(async move { query_servers(&main, &query, &dispatcher, plan).await })
+            tokio::spawn(
+                async move { query_servers(&main_servers, &query, &dispatcher, plan).await },
+            )
         };
         let mut fallback_task = {
             let query = query.to_vec();

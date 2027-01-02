@@ -112,18 +112,15 @@ async fn resolve_protected(
             .parse()
             .expect("default bootstrap dns")
     });
-    let mut selected = None;
-    if let Some((_, servers)) = dns_policy
-        .iter()
-        .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, host))
+    if let Some(address) = crate::dns_upstream::resolve_policy_or_entries(
+        dns_policy,
+        host,
+        proxy_server_nameserver,
+        default_nameserver,
+        Some(protector),
+    )
+    .await
     {
-        selected = resolve_server_entries(servers, default_nameserver, protector).await;
-    }
-    if selected.is_none() {
-        selected =
-            resolve_server_entries(proxy_server_nameserver, default_nameserver, protector).await;
-    }
-    if let Some(address) = selected {
         upstream = address;
     }
     let ips = crate::dns::resolve_host_protected(host, upstream, Some(protector)).await?;
@@ -138,33 +135,6 @@ async fn resolve_protected(
         .into_iter()
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
-}
-
-async fn resolve_server_entries(
-    entries: &[String],
-    default_nameserver: &[String],
-    protector: &dyn SocketProtector,
-) -> Option<SocketAddr> {
-    for raw in entries {
-        let Some(server) = crate::dns_plan::parse_server(raw) else {
-            continue;
-        };
-        if let Ok(ip) = server.host.parse::<IpAddr>() {
-            return Some(SocketAddr::new(ip, server.port));
-        }
-        for bootstrap in default_nameserver {
-            let Ok(bootstrap) = bootstrap.trim().parse::<SocketAddr>() else {
-                continue;
-            };
-            if let Ok(addresses) =
-                crate::dns::resolve_host_protected(&server.host, bootstrap, Some(protector)).await
-                && let Some(ip) = addresses.first()
-            {
-                return Some(SocketAddr::new(*ip, server.port));
-            }
-        }
-    }
-    None
 }
 
 async fn dial_protected(

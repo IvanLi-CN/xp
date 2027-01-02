@@ -3,7 +3,7 @@
 use crate::config::{DnsConfig, DnsEnhancedMode, FakeIpFilterMode};
 use ipnet::IpNet;
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,12 +104,10 @@ impl DnsPlan {
     }
 
     pub(crate) fn is_polluted(&self, ip: IpAddr) -> bool {
-        if self.fallback_geoip && self.geoip_table.iter().any(|net| net.contains(&ip)) {
-            // belongs to the configured country
-        } else if self.fallback_geoip && !is_geoip_exempt(ip) {
-            return true;
-        }
-        self.fallback_ipcidr.iter().any(|net| net.contains(&ip))
+        (self.fallback_geoip
+            && !self.geoip_table.iter().any(|net| net.contains(&ip))
+            && !is_geoip_exempt(ip))
+            || self.fallback_ipcidr.iter().any(|net| net.contains(&ip))
     }
 
     pub(crate) fn should_use_fake(&self, domain: &str) -> bool {
@@ -149,22 +147,26 @@ fn rule_domain_matches(rule: &str, domain: &str) -> bool {
     domain_matches(rule, &domain)
 }
 
+fn is_special_v4(v4: Ipv4Addr) -> bool {
+    v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+}
+
+fn is_special_v6(v6: Ipv6Addr) -> bool {
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || ((v6.segments()[0] & 0xfe00) == 0xfc00)
+        || ((v6.segments()[0] & 0xffc0) == 0xfe80)
+}
+
 fn is_geoip_exempt(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-        }
-        IpAddr::V6(v6) => {
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || ((v6.segments()[0] & 0xfe00) == 0xfc00)
-                || ((v6.segments()[0] & 0xffc0) == 0xfe80)
-        }
+        IpAddr::V4(v4) => is_special_v4(v4),
+        IpAddr::V6(v6) => is_special_v6(v6),
     }
 }
 
@@ -173,21 +175,11 @@ fn is_geoip_exempt(ip: IpAddr) -> bool {
 pub(crate) fn is_global_unicast(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_private()
-                && !v4.is_loopback()
-                && !v4.is_link_local()
-                && !v4.is_unspecified()
-                && !v4.is_multicast()
+            !is_special_v4(v4)
                 && !v4.is_broadcast()
                 && !matches!(v4.octets(), [100, 64..=127, _, _])
         }
-        IpAddr::V6(v6) => {
-            !v6.is_loopback()
-                && !v6.is_unspecified()
-                && !v6.is_multicast()
-                && (v6.segments()[0] & 0xfe00) != 0xfc00
-                && (v6.segments()[0] & 0xffc0) != 0xfe80
-        }
+        IpAddr::V6(v6) => !is_special_v6(v6),
     }
 }
 
@@ -275,49 +267,18 @@ fn parse_servers_with_respect(entries: &[String], respect_rules: bool) -> Vec<Dn
 }
 
 pub(crate) fn parse_server(raw: &str) -> Option<DnsServer> {
-    let trimmed = raw.trim();
-    let (base, fragment) = match trimmed.split_once('#') {
-        Some((base, fragment)) => (base.trim(), Some(fragment.trim())),
-        None => (trimmed, None),
-    };
-    let (scheme, rest) = match base.split_once("://") {
-        Some((scheme, rest)) => (Some(scheme.to_ascii_lowercase()), rest),
-        None => (None, base),
-    };
-    let (host, port) = split_host_port(rest)?;
-    let mut tcp_only = scheme.as_deref() == Some("tcp");
-    let egress = match fragment {
-        None => DnsEgress::Direct,
-        Some("DIRECT") => DnsEgress::Direct,
-        Some("RULES") => {
-            tcp_only = true;
-            DnsEgress::Rules
-        }
-        Some(name) => {
-            tcp_only = true;
-            DnsEgress::Proxy(name.to_owned())
-        }
+    let parsed = crate::config::parse_dns_server("dns", raw).ok()?;
+    let egress = match parsed.fragment.as_deref() {
+        None | Some("DIRECT") => DnsEgress::Direct,
+        Some("RULES") => DnsEgress::Rules,
+        Some(name) => DnsEgress::Proxy(name.to_owned()),
     };
     Some(DnsServer {
-        host,
-        port,
-        tcp_only,
+        host: parsed.host,
+        port: parsed.port,
+        tcp_only: parsed.tcp_only,
         egress,
     })
-}
-
-fn split_host_port(address: &str) -> Option<(String, u16)> {
-    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        (host, tail.strip_prefix(':')?)
-    } else {
-        address.rsplit_once(':')?
-    };
-    let port: u16 = port.parse().ok()?;
-    if port == 0 || host.trim().is_empty() {
-        return None;
-    }
-    Some((host.trim().to_owned(), port))
 }
 
 #[cfg(test)]
@@ -335,5 +296,13 @@ mod tests {
         assert!(domain_matches("+.example.com", "a.example.com"));
         assert!(domain_matches("*.example.com", "a.example.com"));
         assert!(domain_matches("example.com", "example.com"));
+    }
+
+    #[test]
+    fn shared_parser_rejects_unsupported_and_proxy_udp_servers() {
+        assert!(parse_server("https://1.1.1.1:53").is_none());
+        assert!(parse_server("udp://1.1.1.1:53#Proxy").is_none());
+        assert!(parse_server("1.1.1.1:53#").is_none());
+        assert!(parse_server("tcp://1.1.1.1:53#Proxy").is_some_and(|server| server.tcp_only));
     }
 }

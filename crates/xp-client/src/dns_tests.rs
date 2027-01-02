@@ -537,11 +537,8 @@ async fn fake_ip_mode_answers_fake_ttl_and_empty_aaaa_svcb() {
         &Default::default(),
         ResourceProfile::Soft,
     );
-    let config = crate::dns_integration_tests::config_with(
-        DnsConfig::default(),
-        Default::default(),
-        Vec::new(),
-    );
+    let config =
+        crate::test_support::config_with(DnsConfig::default(), Default::default(), Vec::new());
     let snapshot = crate::config::build_routing_snapshot(&config, ResourceProfile::Soft)
         .await
         .expect("snapshot");

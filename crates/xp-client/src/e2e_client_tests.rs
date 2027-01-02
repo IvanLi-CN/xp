@@ -194,37 +194,10 @@ fn query_question_end(msg: &[u8]) -> Option<usize> {
     None
 }
 
-async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("origin addr");
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n > 0 {
-                    let body = b"origin-ok";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.write_all(body).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
 #[tokio::test]
 async fn system_proxy_e2e_routes_ss2022_and_direct_with_metrics() {
     let dir = scratch_dir("sysproxy");
-    let (origin_addr, origin_task) = spawn_echo_http_origin().await;
+    let (origin_addr, origin_task) = crate::test_support::spawn_http_origin("origin-ok").await;
     let (ss_addr, ss_task) = spawn_ss2022_server(Some(origin_addr)).await;
     let mixed_listen = pick_free_loopback_port();
 

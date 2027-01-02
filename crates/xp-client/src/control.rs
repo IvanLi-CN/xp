@@ -4,7 +4,7 @@
 //! truncate while `AttachVlanTun` delivers kernel-owned `xpvN` descriptors to the
 //! unprivileged core process.
 
-use crate::config::{ClientConfig, DnsConfig, SnifferConfig, build_routing_snapshot_with_health};
+use crate::config::{ClientConfig, build_routing_snapshot_with_health};
 use crate::dispatch::{Dispatcher, RoutingSnapshot};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::profile::ResourceProfile;
@@ -13,7 +13,7 @@ use crate::vlan::dial::RealHubDialer;
 use crate::vlan::manager::{VlanManager, VlanManagerTiming};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::{OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
@@ -38,8 +38,6 @@ struct PendingSnapshot {
     config: ClientConfig,
 }
 
-type NetworkConfig = (DnsConfig, BTreeMap<String, Vec<String>>, SnifferConfig);
-
 /// Shared core state exposed to the control endpoint.
 pub struct CoreState {
     pub metrics: Arc<Metrics>,
@@ -51,7 +49,7 @@ pub struct CoreState {
     pending: Mutex<Option<PendingSnapshot>>,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<crate::dns::Resolver>,
-    network: Mutex<Option<NetworkConfig>>,
+    network: Mutex<Option<crate::dns::NetworkConfig>>,
     pub vlan_manager: Arc<VlanManager>,
     profile: ResourceProfile,
     pub shutdown: Notify,
@@ -337,7 +335,9 @@ async fn dispatch(frame: &[u8], attached_fd: Option<OwnedFd>, state: &CoreState)
             }
             let entry = pending.take().expect("generation matched");
             drop(pending);
-            apply_network_config(state, &entry.config);
+            state
+                .resolver
+                .apply_network_config(&state.network, &entry.config, state.profile);
             if state.dispatcher.replace(entry.snapshot) {
                 state.resolver.clear();
             }
@@ -388,29 +388,6 @@ async fn dispatch(frame: &[u8], attached_fd: Option<OwnedFd>, state: &CoreState)
     }
 }
 
-fn apply_network_config(state: &CoreState, config: &ClientConfig) {
-    let next = (
-        config.dns.clone(),
-        config.routing.geoip.clone(),
-        config.sniffer.clone(),
-    );
-    let mut active = state.network.lock().expect("network");
-    let dns_changed = active
-        .as_ref()
-        .is_none_or(|previous| previous.0 != next.0 || previous.1 != next.1);
-    let sniffer_changed = active.as_ref().is_none_or(|previous| previous.2 != next.2);
-    if dns_changed {
-        state.resolver.reload(&next.0, &next.1, state.profile);
-    }
-    if sniffer_changed {
-        state.resolver.reload_sniffer(&next.2, state.profile);
-    }
-    state.resolver.reload_diagnostics(&config.diagnostics);
-    if dns_changed || sniffer_changed {
-        *active = Some(next);
-    }
-}
-
 fn sync_core_vlan_manager(state: &CoreState, config: &ClientConfig) {
     let seed = config
         .vlan_peer_private_key
@@ -426,6 +403,9 @@ fn sync_core_vlan_manager(state: &CoreState, config: &ClientConfig) {
     state
         .vlan_manager
         .set_bootstrap_dns(Some(state.dispatcher.snapshot().dns_upstream), false);
+    state
+        .vlan_manager
+        .set_proxy_server_nameserver(config.dns.proxy_server_nameserver.clone());
     state.vlan_manager.set_proxy_dns_policy(
         config.dns.proxy_server_nameserver_policy.clone(),
         config.dns.default_nameserver.clone(),

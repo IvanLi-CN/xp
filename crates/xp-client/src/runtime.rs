@@ -56,12 +56,6 @@ struct PendingSnapshot {
     config: ClientConfig,
 }
 
-type NetworkConfig = (
-    crate::config::DnsConfig,
-    std::collections::BTreeMap<String, Vec<String>>,
-    crate::config::SnifferConfig,
-);
-
 /// Embeddable single-process client engine shared by desktop and mobile apps.
 pub struct ClientRuntime {
     profile: ResourceProfile,
@@ -72,7 +66,7 @@ pub struct ClientRuntime {
     protector: Mutex<Option<Arc<dyn SocketProtector>>>,
     dispatcher: Arc<Dispatcher>,
     resolver: Arc<Resolver>,
-    network: Mutex<Option<NetworkConfig>>,
+    network: Mutex<Option<crate::dns::NetworkConfig>>,
     metrics: Arc<Metrics>,
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
@@ -138,11 +132,7 @@ impl ClientRuntime {
             protector: Mutex::new(active_protector),
             dispatcher,
             resolver,
-            network: Mutex::new(Some((
-                config.dns.clone(),
-                config.routing.geoip.clone(),
-                config.sniffer.clone(),
-            ))),
+            network: Mutex::new(Some(crate::dns::NetworkConfig::from_config(config))),
             metrics,
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
@@ -261,27 +251,9 @@ impl ClientRuntime {
         let dns_route = staged
             .snapshot
             .format_dns_route(&staged.snapshot.dns_route());
-        let next = (
-            staged.config.dns.clone(),
-            staged.config.routing.geoip.clone(),
-            staged.config.sniffer.clone(),
-        );
-        let mut active = self.network.lock().expect("network");
-        let dns_changed = active
-            .as_ref()
-            .is_none_or(|previous| previous.0 != next.0 || previous.1 != next.1);
-        let sniffer_changed = active.as_ref().is_none_or(|previous| previous.2 != next.2);
-        if dns_changed {
-            self.resolver.reload(&next.0, &next.1, self.profile);
-        }
-        if sniffer_changed {
-            self.resolver.reload_sniffer(&next.2, self.profile);
-        }
-        self.resolver.reload_diagnostics(&staged.config.diagnostics);
-        if dns_changed || sniffer_changed {
-            *active = Some(next);
-        }
-        drop(active);
+        let dns_changed =
+            self.resolver
+                .apply_network_config(&self.network, &staged.config, self.profile);
         let endpoint_changed = self.dispatcher.replace(staged.snapshot);
         if endpoint_changed {
             self.resolver.clear();
@@ -359,22 +331,23 @@ impl ClientRuntime {
 
     /// Returns protected `no_proxy` fetch options matching this runtime's active protector.
     pub fn fetch_options(&self) -> FetchOptions {
-        let (dns_policy, default_nameserver) = self
+        let (proxy_server_nameserver, dns_policy, default_nameserver) = self
             .network
             .lock()
             .expect("network")
             .as_ref()
             .map(|network| {
                 (
-                    network.0.proxy_server_nameserver_policy.clone(),
-                    network.0.default_nameserver.clone(),
+                    network.dns.proxy_server_nameserver.clone(),
+                    network.dns.proxy_server_nameserver_policy.clone(),
+                    network.dns.default_nameserver.clone(),
                 )
             })
             .unwrap_or_default();
         FetchOptions {
             protector: self.protector.lock().expect("protector").clone(),
             dns_upstream: Some(self.dispatcher.snapshot().dns_upstream),
-            proxy_server_nameserver: Vec::new(),
+            proxy_server_nameserver,
             dns_policy,
             default_nameserver,
             skip_builtin_external_fetch: false,

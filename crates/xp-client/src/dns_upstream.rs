@@ -8,6 +8,7 @@ use crate::dns_codec::{answers_the_question, parse_query};
 use crate::dns_plan::{DnsEgress, DnsPlan, DnsServer};
 use crate::fake_ip::FakeIpPool;
 use crate::profile::ResourceProfile;
+use std::collections::BTreeMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -16,9 +17,80 @@ use tokio::task::JoinSet;
 use xp_transport::{SocketProtector, Target};
 
 pub(crate) fn build_fake_pool(range: &str, profile: ResourceProfile) -> FakeIpPool {
+    let default_range = crate::config::default_fake_ip_range();
     FakeIpPool::new(range, profile.fake_ip_entries()).unwrap_or_else(|| {
-        FakeIpPool::new("198.18.0.1/16", profile.fake_ip_entries()).expect("default fake range")
+        FakeIpPool::new(&default_range, profile.fake_ip_entries()).expect("default fake range")
     })
+}
+
+pub(crate) async fn resolve_host_with_bootstraps(
+    host: &str,
+    port: u16,
+    bootstraps: &[SocketAddr],
+    protector: Option<&dyn SocketProtector>,
+) -> io::Result<SocketAddr> {
+    let mut last = None;
+    for bootstrap in bootstraps {
+        match resolve_host_protected(host, *bootstrap, protector).await {
+            Ok(addresses) if !addresses.is_empty() => {
+                return Ok(SocketAddr::new(addresses[0], port));
+            }
+            Ok(_) => {}
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("cannot resolve DNS server {host}"),
+        )
+    }))
+}
+
+fn parse_bootstraps(entries: &[String]) -> Vec<SocketAddr> {
+    entries
+        .iter()
+        .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .collect()
+}
+
+pub(crate) async fn resolve_server_entries(
+    entries: &[String],
+    default_nameserver: &[String],
+    protector: Option<&dyn SocketProtector>,
+) -> Option<SocketAddr> {
+    let bootstraps = parse_bootstraps(default_nameserver);
+    for raw in entries {
+        let Some(server) = crate::dns_plan::parse_server(raw) else {
+            continue;
+        };
+        if let Ok(ip) = server.host.parse::<IpAddr>() {
+            return Some(SocketAddr::new(ip, server.port));
+        }
+        if let Ok(address) =
+            resolve_host_with_bootstraps(&server.host, server.port, &bootstraps, protector).await
+        {
+            return Some(address);
+        }
+    }
+    None
+}
+
+pub(crate) async fn resolve_policy_or_entries(
+    policy: &BTreeMap<String, Vec<String>>,
+    host: &str,
+    entries: &[String],
+    default_nameserver: &[String],
+    protector: Option<&dyn SocketProtector>,
+) -> Option<SocketAddr> {
+    if let Some((_, servers)) = policy
+        .iter()
+        .find(|(pattern, _)| crate::dns_plan::domain_matches(pattern, host))
+        && let Some(address) = resolve_server_entries(servers, default_nameserver, protector).await
+    {
+        return Some(address);
+    }
+    resolve_server_entries(entries, default_nameserver, protector).await
 }
 
 pub(crate) async fn resolve_dns_server_addr(
@@ -39,27 +111,32 @@ pub(crate) async fn resolve_dns_server_addr(
     {
         return Ok(address);
     }
-    let mut last = None;
-    for bootstrap in &plan.default_nameserver {
-        match resolve_host_protected(&server.host, *bootstrap, protector).await {
-            Ok(addresses) if !addresses.is_empty() => {
-                let address = SocketAddr::new(addresses[0], server.port);
-                plan.server_addr_cache
-                    .lock()
-                    .expect("dns server cache")
-                    .insert(key, address);
-                return Ok(address);
-            }
-            Ok(_) => {}
-            Err(error) => last = Some(error),
-        }
-    }
-    Err(last.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("cannot resolve DNS server {}", server.host),
-        )
-    }))
+    let address = resolve_host_with_bootstraps(
+        &server.host,
+        server.port,
+        &plan.default_nameserver,
+        protector,
+    )
+    .await?;
+    plan.server_addr_cache
+        .lock()
+        .expect("dns server cache")
+        .insert(key, address);
+    Ok(address)
+}
+
+async fn query_one(
+    plan: Arc<DnsPlan>,
+    server: DnsServer,
+    query: Vec<u8>,
+    dispatcher: Arc<Dispatcher>,
+) -> io::Result<Vec<u8>> {
+    tokio::time::timeout(
+        UPSTREAM_TIMEOUT,
+        query_server_plan(plan, server, query, dispatcher),
+    )
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
 }
 
 pub(crate) async fn query_servers(
@@ -72,12 +149,13 @@ pub(crate) async fn query_servers(
         return Err(io::Error::other("no DNS server configured"));
     }
     if servers.len() == 1 {
-        let response = tokio::time::timeout(
-            UPSTREAM_TIMEOUT,
-            query_server_plan(plan, servers[0].clone(), query.to_vec(), dispatcher.clone()),
+        let response = query_one(
+            Arc::clone(&plan),
+            servers[0].clone(),
+            query.to_vec(),
+            Arc::clone(dispatcher),
         )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))??;
+        .await?;
         return validate_response(query, &response);
     }
     let mut set = JoinSet::new();
@@ -86,14 +164,7 @@ pub(crate) async fn query_servers(
         let query = query.to_vec();
         let dispatcher = Arc::clone(dispatcher);
         let server = server.clone();
-        set.spawn(async move {
-            tokio::time::timeout(
-                UPSTREAM_TIMEOUT,
-                query_server_plan(plan, server, query, dispatcher),
-            )
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "dns upstream timed out"))?
-        });
+        set.spawn(query_one(plan, server, query, dispatcher));
     }
     let mut last = None;
     while let Some(result) = set.join_next().await {

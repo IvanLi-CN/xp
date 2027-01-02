@@ -372,6 +372,31 @@ fn string_list(value: &Value) -> Vec<String> {
     }
 }
 
+fn string_list_checked(
+    value: &Value,
+    label: &str,
+    skipped: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    match value {
+        Value::String(text) => Some(vec![text.clone()]),
+        Value::Sequence(sequence) => {
+            let mut out = Vec::with_capacity(sequence.len());
+            for item in sequence {
+                if let Some(text) = item.as_str() {
+                    out.push(text.to_owned());
+                } else {
+                    skipped.push(format!("{label}: non-string entry ignored"));
+                }
+            }
+            Some(out)
+        }
+        _ => {
+            skipped.push(format!("{label}: expected a string or list"));
+            None
+        }
+    }
+}
+
 pub(crate) fn profile_sniffer(
     document: &Value,
     skipped: &mut Vec<String>,
@@ -397,32 +422,36 @@ pub(crate) fn profile_sniffer(
     if let Some(flag) = map.get("parse-pure-ip").and_then(|v| v.as_bool()) {
         sniffer.parse_pure_ip = flag;
     }
-    if let Some(value) = map.get("force-domain") {
-        if value.as_bool().is_some() {
-            skipped.push("sniffer.force-domain: expected a list".into());
-        } else {
-            sniffer.force_domain =
-                filter_domain_matchers(string_list(value), "sniffer.force-domain", skipped);
-        }
-    }
     for (key, value) in &map {
         match key.as_str() {
-            "enable"
-            | "override-destination"
-            | "force-dns-mapping"
-            | "parse-pure-ip"
-            | "force-domain" => {}
+            "enable" | "override-destination" | "force-dns-mapping" | "parse-pure-ip" => {}
+            "force-domain" => {
+                if let Some(entries) = string_list_checked(value, "sniffer.force-domain", skipped) {
+                    sniffer.force_domain =
+                        filter_domain_matchers(entries, "sniffer.force-domain", skipped);
+                }
+            }
             "skip-domain" => {
-                sniffer.skip_domain =
-                    filter_domain_matchers(string_list(value), "sniffer.skip-domain", skipped);
+                if let Some(entries) = string_list_checked(value, "sniffer.skip-domain", skipped) {
+                    sniffer.skip_domain =
+                        filter_domain_matchers(entries, "sniffer.skip-domain", skipped);
+                }
             }
             "skip-src-address" => {
-                sniffer.skip_src_address =
-                    filter_cidrs(string_list(value), "sniffer.skip-src-address", skipped);
+                if let Some(entries) =
+                    string_list_checked(value, "sniffer.skip-src-address", skipped)
+                {
+                    sniffer.skip_src_address =
+                        filter_cidrs(entries, "sniffer.skip-src-address", skipped);
+                }
             }
             "skip-dst-address" => {
-                sniffer.skip_dst_address =
-                    filter_cidrs(string_list(value), "sniffer.skip-dst-address", skipped);
+                if let Some(entries) =
+                    string_list_checked(value, "sniffer.skip-dst-address", skipped)
+                {
+                    sniffer.skip_dst_address =
+                        filter_cidrs(entries, "sniffer.skip-dst-address", skipped);
+                }
             }
             "sniff" => sniffer.sniff = parse_sniff_protocols(value, skipped),
             other => skipped.push(format!("sniffer.{other}: unsupported profile field")),
@@ -610,7 +639,7 @@ mod tests {
         assert!(skipped.iter().any(|item| item.contains("geosite:")));
         assert!(skipped.iter().any(|item| item.contains("udp://")));
         assert!(skipped.iter().any(|item| item.contains("not-a-cidr")));
-        let config = crate::dns_integration_tests::config_with(dns, sniffer, Vec::new());
+        let config = crate::test_support::config_with(dns, sniffer, Vec::new());
         config
             .validate_with(crate::profile::ResourceProfile::Soft)
             .expect("lenient profile must remain valid");
@@ -634,7 +663,7 @@ mod tests {
         assert_eq!(dns.default_nameserver, vec!["[2400:3200::1]:53"]);
         assert_eq!(dns.cache_max_size, 512);
         assert!(skipped.iter().any(|item| item.contains("cache-max-size")));
-        let config = crate::dns_integration_tests::config_with(
+        let config = crate::test_support::config_with(
             dns,
             crate::config::SnifferConfig::default(),
             Vec::new(),
@@ -654,5 +683,33 @@ mod tests {
                 .iter()
                 .any(|item| item.contains("no supported entries"))
         );
+    }
+
+    #[test]
+    fn reports_non_list_sniffer_fields() {
+        let document: Value = serde_yaml_ng::from_str(concat!(
+            "sniffer:\n",
+            "  force-domain: true\n",
+            "  skip-domain: 7\n",
+            "  skip-src-address: false\n",
+        ))
+        .expect("yaml");
+        let mut skipped = Vec::new();
+        let sniffer = profile_sniffer(&document, &mut skipped).expect("sniffer");
+        assert!(sniffer.force_domain.is_empty());
+        assert!(sniffer.skip_domain.is_empty());
+        assert!(sniffer.skip_src_address.is_empty());
+        for label in [
+            "sniffer.force-domain",
+            "sniffer.skip-domain",
+            "sniffer.skip-src-address",
+        ] {
+            assert!(
+                skipped
+                    .iter()
+                    .any(|item| item.contains(label) && item.contains("expected a string or list")),
+                "{label}: {skipped:?}"
+            );
+        }
     }
 }
