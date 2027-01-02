@@ -268,6 +268,8 @@ async fn leaving_fake_ip_clears_pool_and_mapping() {
     assert!(!resolver.is_fake_ip(fake_ip));
     assert!(resolver.fake_domain(fake_ip).is_none());
     assert!(resolver.domain_for(fake_ip).is_none());
+    resolver.reload(&dns, &BTreeMap::new(), ResourceProfile::Soft);
+    assert!(resolver.fake_domain(fake_ip).is_none());
 }
 
 #[tokio::test]

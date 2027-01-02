@@ -1,6 +1,8 @@
 //! Configuration redaction and restart-required helpers used by the daemon API.
 
-use crate::config::{ClientConfig, Endpoint, ProjectionState, TransportConfig, validate_server};
+use crate::config::{
+    ClientConfig, Endpoint, ProjectionState, TransportConfig, has_geoip_table, validate_server,
+};
 use crate::policy_groups::{GroupType, ProxyGroup};
 use crate::routing::{RoutingMode, RuleProvider, RuleProviderBehavior};
 #[cfg(target_os = "linux")]
@@ -876,12 +878,7 @@ pub(crate) fn apply_imported_report(
     }
     if import_network && config.dns.fallback_filter.geoip {
         let code = config.dns.fallback_filter.geoip_code.trim();
-        let has_table = config
-            .routing
-            .geoip
-            .keys()
-            .any(|key| key.eq_ignore_ascii_case(code));
-        if !has_table && config.dns.fallback.is_empty() {
+        if !has_geoip_table(&config.routing.geoip, code) && config.dns.fallback.is_empty() {
             config.dns.fallback_filter.geoip = false;
             skipped.push(format!(
                 "dns.fallback-filter.geoip: disabled; routing.geoip table {code} is unavailable"

@@ -673,6 +673,20 @@ fn parse_cidr(field: &str, raw: &str) -> Result<IpNet> {
         .with_context(|| format!("{field} {raw} is not a CIDR"))
 }
 
+/// True when `routing.geoip` contains at least one usable CIDR for `code`.
+pub(crate) fn has_geoip_table(geoip: &BTreeMap<String, Vec<String>>, code: &str) -> bool {
+    let code = code.trim();
+    geoip
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case(code))
+        .is_some_and(|(_, cidrs)| {
+            cidrs.iter().any(|raw| {
+                let raw = raw.trim();
+                !raw.is_empty() && !raw.starts_with('#') && raw.parse::<IpNet>().is_ok()
+            })
+        })
+}
+
 fn validate_address_matcher(field: &str, raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "{field} is empty");
@@ -798,12 +812,7 @@ impl ClientConfig {
         if dns.fallback_filter.geoip {
             let code = dns.fallback_filter.geoip_code.trim();
             anyhow::ensure!(!code.is_empty(), "dns.fallback-filter.geoip-code is empty");
-            let has_table = self
-                .routing
-                .geoip
-                .keys()
-                .any(|key| key.eq_ignore_ascii_case(code));
-            if !has_table && dns.fallback.is_empty() {
+            if !has_geoip_table(&self.routing.geoip, code) && dns.fallback.is_empty() {
                 anyhow::bail!("dns.fallback-filter.geoip requires routing.geoip table {code}");
             }
         }

@@ -702,6 +702,9 @@ impl Resolver {
         if policy_hit || plan.fallback.is_empty() {
             return query_servers(main, query, dispatcher, Arc::clone(&plan)).await;
         }
+        if plan.fallback_geoip && plan.geoip_table.is_empty() {
+            return query_servers(&plan.fallback, query, dispatcher, Arc::clone(&plan)).await;
+        }
         if plan.domain_fallback(&parsed.name) {
             return query_servers(&plan.fallback, query, dispatcher, Arc::clone(&plan)).await;
         }

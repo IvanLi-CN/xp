@@ -853,7 +853,7 @@ async fn open_routed(
             .clone()
             .or_else(|| domain.clone())
             .unwrap_or_else(|| target.host_string())
-    } else if dest.is_none() {
+    } else if decision.target == ResolvedTarget::Direct || dest.is_none() {
         domain.clone().unwrap_or_else(|| target.host_string())
     } else {
         target.host_string()
