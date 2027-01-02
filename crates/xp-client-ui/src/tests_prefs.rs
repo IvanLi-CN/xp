@@ -94,7 +94,7 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
         ))
         .expect_err("first host reload must fail");
     assert!(err.to_string().contains("reload failed"), "{err:#}");
-    assert!(hooks.reloads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+    assert_eq!(hooks.reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
     assert_eq!(
         hooks.disconnects.load(std::sync::atomic::Ordering::SeqCst),
         0
@@ -155,9 +155,9 @@ fn desktop_reconnect_failure_rolls_back_to_previous_port() {
         ))
         .expect_err("first reconnect hook must fail");
     assert!(err.to_string().contains("after connect failed"), "{err:#}");
-    assert!(
-        hooks.after_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
-        "rollback must reconnect after the failed hook"
+    assert_eq!(
+        hooks.after_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2
     );
     assert!(
         hooks.before_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
