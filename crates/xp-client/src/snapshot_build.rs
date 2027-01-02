@@ -490,7 +490,6 @@ pub async fn build_routing_snapshot_with_protector(
         let mut local_inbound_may_select_proxy = false;
         for target in &local_inbound_targets {
             compiled.groups.collect_dialed(target, &mut needed);
-            compiled.groups.collect_required(target, &mut strict);
             if compiled.groups.resolve_target_readonly(target) == ResolvedTarget::Proxy {
                 local_inbound_requires_selected = true;
             }
@@ -500,7 +499,6 @@ pub async fn build_routing_snapshot_with_protector(
         }
         if local_inbound_requires_selected && !selected_id.is_empty() {
             needed.insert(selected_id.clone());
-            strict.insert(selected_id.clone());
         } else if local_inbound_may_select_proxy && !selected_id.is_empty() {
             // A preferred group member may be skipped after pool construction, so keep the
             // selected endpoint pooled as the runtime PROXY fallback.

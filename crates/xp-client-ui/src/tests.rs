@@ -1,4 +1,5 @@
 use crate::{MainWindow, UiController, UiOptions};
+use slint::ComponentHandle;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use std::rc::Rc;
@@ -6,6 +7,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use xp_client::profile::ResourceProfile;
 use xp_client::session::ClientSession;
+use xp_test_ports::{free_port, occupy_port};
+
+#[path = "tests_prefs.rs"]
+mod prefs;
 
 struct HeadlessPlatform {
     window: Rc<MinimalSoftwareWindow>,
@@ -29,9 +34,14 @@ fn init_headless_platform() -> Rc<MinimalSoftwareWindow> {
 struct ReloadHooks {
     reloads: std::sync::atomic::AtomicUsize,
     disconnects: std::sync::atomic::AtomicUsize,
+    connecting: std::sync::atomic::AtomicBool,
 }
 
 impl crate::PlatformHooks for ReloadHooks {
+    fn is_connecting(&self) -> Option<bool> {
+        Some(self.connecting.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn reloads_connected_ingress(&self) -> bool {
         true
     }
@@ -59,42 +69,6 @@ fn scratch_config() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir.join("config.json")
 }
-fn next_ui_port_candidate() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-    // Stay below the OS ephemeral range so proxy dials cannot grab the chosen port.
-    33000 + (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
-}
-
-fn free_ui_port(bind_addr: &str, excluded: &[u16]) -> u16 {
-    for _ in 0..1000 {
-        let port = next_ui_port_candidate();
-        if excluded.contains(&port) {
-            continue;
-        }
-        if let Ok(listener) = std::net::TcpListener::bind((bind_addr, port))
-            && listener.local_addr().is_ok_and(|addr| addr.port() == port)
-        {
-            return port;
-        }
-    }
-    panic!("no free port in 33000..34000 on {bind_addr} excluding {excluded:?}");
-}
-
-fn occupy_ui_port_excluding(bind_addr: &str, excluded: &[u16]) -> (std::net::TcpListener, u16) {
-    for _ in 0..1000 {
-        let port = next_ui_port_candidate();
-        if excluded.contains(&port) {
-            continue;
-        }
-        if let Ok(listener) = std::net::TcpListener::bind((bind_addr, port))
-            && listener.local_addr().is_ok_and(|addr| addr.port() == port)
-        {
-            return (listener, port);
-        }
-    }
-    panic!("no occupiable port in 33000..34000 on {bind_addr} excluding {excluded:?}");
-}
-
 #[test]
 fn about_view_version_and_mihomo_workflow_bind_cleanly() {
     let _sw = init_headless_platform();
@@ -312,6 +286,28 @@ rules:
     assert!(initial.port_text.is_empty());
     assert!(!win.get_allow_lan());
 
+    win.show().expect("show settings window");
+    slint::platform::update_timers_and_animations();
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft("12345".into());
+    slint::platform::update_timers_and_animations();
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::WindowActiveChanged(true));
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::KeyPressed { text: "9".into() });
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::KeyReleased { text: "9".into() });
+    assert!(
+        win.get_local_inbound_port_draft().as_str() == "912345",
+        "PortEditor must focus its input when opened, draft={:?}",
+        win.get_local_inbound_port_draft().as_str()
+    );
+    win.set_local_inbound_editing_key("".into());
+    win.set_local_inbound_port_draft("".into());
+
     let wait_for = |condition: &mut dyn FnMut() -> bool| {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while !condition() && std::time::Instant::now() < deadline {
@@ -361,7 +357,7 @@ rules:
     let randomized_port = find_row(&key).port_text.to_string();
     assert_ne!(randomized_port, assigned_port);
 
-    let edited_port = free_ui_port("127.0.0.1", &[]).to_string();
+    let edited_port = free_port("127.0.0.1", &[]).to_string();
     win.set_local_inbound_editing_key(key.clone().into());
     win.set_local_inbound_port_draft(edited_port.clone().into());
     win.invoke_save_local_inbound_port(key.clone().into(), edited_port.clone().into());
@@ -381,7 +377,7 @@ rules:
     assert_eq!(find_row(&key).port_text.as_str(), edited_port);
 
     let initial_mixed_port =
-        free_ui_port("127.0.0.1", &[edited_port.parse().expect("port")]).to_string();
+        free_port("127.0.0.1", &[edited_port.parse().expect("port")]).to_string();
     win.set_mixed_listen_port_draft(initial_mixed_port.clone().into());
     win.invoke_save_mixed_listen_port(initial_mixed_port.clone().into());
     wait_for(&mut || {
@@ -410,8 +406,14 @@ rules:
     let randomized_mixed_port = win.get_mixed_listen_port_text().to_string();
     assert_ne!(randomized_mixed_port, initial_mixed_port);
 
-    let edited_mixed_port =
-        free_ui_port("0.0.0.0", &[edited_port.parse().expect("port")]).to_string();
+    let edited_mixed_port = free_port(
+        "0.0.0.0",
+        &[
+            edited_port.parse().expect("port"),
+            randomized_mixed_port.parse().expect("port"),
+        ],
+    )
+    .to_string();
     win.set_mixed_listen_port_draft(edited_mixed_port.clone().into());
     win.invoke_save_mixed_listen_port(edited_mixed_port.clone().into());
     wait_for(&mut || {
@@ -463,7 +465,7 @@ rules:
             .await
             .expect("import");
     });
-    let base_port = free_ui_port("127.0.0.1", &[]);
+    let base_port = free_port("127.0.0.1", &[]);
     rt.block_on(async {
         let mut guard = session.lock().await;
         guard.set_mixed_listen_port(base_port).await.expect("port");
@@ -478,6 +480,7 @@ rules:
         Some(Arc::clone(&hooks)),
         UiOptions::default(),
     );
+    let filters = controller.filters();
     controller.refresh_now();
     assert!(win.get_connected());
     assert_eq!(
@@ -493,11 +496,12 @@ rules:
         assert!(condition(), "condition timed out");
     };
 
-    let (occupied, occupied_port) = occupy_ui_port_excluding("127.0.0.1", &[base_port]);
+    let (occupied, occupied_port) = occupy_port("127.0.0.1", &[base_port]);
     let err = rt
         .block_on(crate::actions_prefs::apply_mixed_listen_change(
             &session,
             &hooks,
+            Some(&filters),
             crate::actions_prefs::MixedListenChange::SetPort(occupied_port),
         ))
         .expect_err("occupied port must be rejected");
@@ -511,6 +515,7 @@ rules:
     rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
         &session,
         &hooks,
+        Some(&filters),
         crate::actions_prefs::MixedListenChange::SetPort(base_port),
     ))
     .expect("unchanged port must be a no-op");
@@ -537,11 +542,15 @@ rules:
     );
 
     let reload_hooks = Arc::new(ReloadHooks::default());
+    reload_hooks
+        .connecting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     let reload_dyn: Arc<dyn crate::PlatformHooks> = reload_hooks.clone();
     rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
         &session,
         &reload_dyn,
-        crate::actions_prefs::MixedListenChange::SetAllowLan(false),
+        Some(&filters),
+        crate::actions_prefs::MixedListenChange::ToggleAllowLan,
     ))
     .expect("host-owned reload must not disconnect");
     assert_eq!(
@@ -560,6 +569,14 @@ rules:
         let guard = session.lock().await;
         guard.is_connected() && !guard.allow_lan()
     }));
+    assert!(filters.lock().expect("filters").connecting);
+
+    let mut stale_view = rt.block_on(async { session.lock().await.snapshot_view(false) });
+    crate::actions::overlay_connecting(&mut stale_view, &filters.lock().expect("filters"));
+    assert!(
+        stale_view.connecting,
+        "unrelated snapshots must not clear host connecting state"
+    );
 
     rt.block_on(async { session.lock().await.disconnect().await });
     drop(occupied);

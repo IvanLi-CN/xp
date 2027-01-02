@@ -194,7 +194,7 @@ impl ClientRuntime {
             .collect()
     }
 
-    /// Attaches a pre-bound loopback mixed proxy listener to this running runtime.
+    /// Attaches a pre-bound loopback or LAN-shared mixed proxy listener to this running runtime.
     pub fn attach_local_proxy(&self, listener: std::net::TcpListener) -> Result<SocketAddr> {
         let _guard = tokio::runtime::Handle::try_current()
             .context("attach_local_proxy requires active Tokio runtime")?;
@@ -353,6 +353,7 @@ impl ClientRuntime {
             }
         }
         let mut started = Vec::new();
+        let snapshot = self.dispatcher.snapshot();
         let context = LocalProxyContext {
             dispatcher: Arc::clone(&self.dispatcher),
             resolver: Arc::clone(&self.resolver),
@@ -369,13 +370,17 @@ impl ClientRuntime {
             {
                 continue;
             }
-            let state = spawn_local_inbound(
-                want.listen,
-                want.allow_lan,
-                want.target.clone(),
-                context.clone(),
-            )
-            .await;
+            let state = if let Some(reason) = snapshot.pinned_target_error(&want.target) {
+                InboundState::Failed(reason)
+            } else {
+                spawn_local_inbound(
+                    want.listen,
+                    want.allow_lan,
+                    want.target.clone(),
+                    context.clone(),
+                )
+                .await
+            };
             started.push((
                 key,
                 InboundSlot {

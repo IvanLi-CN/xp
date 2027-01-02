@@ -33,6 +33,7 @@ slint = { version = "1.19.1", default-features = false, features = [
 
 [dev-dependencies]
 png = "0.18"
+xp-test-ports = { path = "../xp-test-ports" }
 
 [build-dependencies]
 slint-build = "1.19.1"

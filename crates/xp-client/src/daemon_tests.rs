@@ -254,6 +254,84 @@ fn remap_follows_same_name_and_preserves_stable_ids() {
 }
 
 #[test]
+fn remap_follows_local_inbound_access_point_targets() {
+    use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
+    let old = vec![
+        endpoint("old-a", "A", "a.example.com:443"),
+        endpoint("stable", "Stable", "s.example.com:443"),
+        endpoint("gone", "Gone", "g.example.com:443"),
+    ];
+    let mut next = config();
+    next.endpoints = vec![
+        endpoint("new-a", "A", "a.example.com:443"),
+        endpoint("stable", "Stable Renamed", "s.example.com:443"),
+    ];
+    next.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![
+            LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "old-a".into(),
+                    name: "A".into(),
+                },
+                enabled: true,
+                port: Some(40001),
+            },
+            LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "stable".into(),
+                    name: "Stable".into(),
+                },
+                enabled: true,
+                port: Some(40002),
+            },
+            LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "gone".into(),
+                    name: "Gone".into(),
+                },
+                enabled: true,
+                port: Some(40003),
+            },
+            LocalInboundConfig {
+                target: LocalInboundTarget::LandingGroup {
+                    name: "🛬 Local".into(),
+                },
+                enabled: true,
+                port: Some(40004),
+            },
+        ],
+        ..Default::default()
+    });
+    crate::daemon_util::remap_endpoint_references(&mut next, &old);
+    let entries = &next.ingress.as_ref().expect("ingress").local_inbounds;
+    let by_key: BTreeMap<String, &LocalInboundConfig> =
+        entries.iter().map(|entry| (entry.key(), entry)).collect();
+    let remapped = by_key.get("ap:new-a").expect("remapped access point");
+    assert!(remapped.enabled);
+    assert_eq!(remapped.port, Some(40001));
+    assert_eq!(remapped.target.label(), "A");
+    let renamed = by_key.get("ap:stable").expect("stable access point");
+    assert_eq!(renamed.target.label(), "Stable Renamed");
+    let retained = by_key.get("ap:gone").expect("retained access point");
+    assert!(retained.enabled);
+    assert_eq!(retained.port, Some(40003));
+    assert!(by_key.contains_key("landing:🛬 Local"));
+
+    let old_second = next.endpoints.clone();
+    next.endpoints
+        .push(endpoint("new-gone", "Gone", "g.example.com:443"));
+    crate::daemon_util::remap_endpoint_references(&mut next, &old_second);
+    let entries = &next.ingress.as_ref().expect("ingress").local_inbounds;
+    let restored = entries
+        .iter()
+        .find(|entry| entry.key() == "ap:new-gone")
+        .expect("retained access point restored by name");
+    assert!(restored.enabled);
+    assert_eq!(restored.port, Some(40003));
+    assert!(entries.iter().all(|entry| entry.key() != "ap:gone"));
+}
+
+#[test]
 fn remap_keeps_duplicate_endpoint_name_references() {
     let endpoint = |id: &str, name: &str, address: &str| crate::config::Endpoint {
         id: id.to_owned(),

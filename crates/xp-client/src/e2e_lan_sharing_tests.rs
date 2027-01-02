@@ -5,7 +5,7 @@
 //! together, survives persistence, and actually admits LAN peers only while enabled.
 
 use super::e2e_client_tests::{
-    scratch_dir, spawn_echo_http_origin, spawn_ss2022_server, ss_endpoint_named,
+    scratch_dir, spawn_http_origin, spawn_ss2022_server, ss_endpoint_named,
 };
 use crate::config::ClientIngressMode;
 use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
@@ -18,25 +18,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-
-fn pick_free_ports<const N: usize>() -> [u16; N] {
-    let mut ports = Vec::with_capacity(N);
-    // Stay below the OS ephemeral range so proxy dials in earlier phases cannot
-    // grab a future listener port as their local source port.
-    for port in 20000u16..30000 {
-        let Ok(listener) = std::net::TcpListener::bind(("0.0.0.0", port)) else {
-            continue;
-        };
-        if listener.local_addr().is_ok_and(|addr| addr.port() == port) {
-            ports.push(port);
-            if ports.len() == N {
-                break;
-            }
-        }
-    }
-    assert_eq!(ports.len(), N, "not enough free ports in 20000..30000");
-    ports.try_into().expect("exact port count")
-}
+use xp_test_ports::free_ports;
 
 fn is_private_lan(ip: Ipv4Addr) -> bool {
     let octets = ip.octets();
@@ -45,26 +27,42 @@ fn is_private_lan(ip: Ipv4Addr) -> bool {
         || (octets[0] == 192 && octets[1] == 168)
 }
 
-fn local_lan_ipv4() -> Option<Ipv4Addr> {
-    if let Ok(raw) = std::env::var("XP_E2E_LAN_IP")
-        && let Ok(ip) = raw.parse::<Ipv4Addr>()
-    {
-        return Some(ip);
+fn validate_lan_ipv4(ip: Ipv4Addr) -> Result<Ipv4Addr, String> {
+    if ip.is_loopback() || ip.is_link_local() || !is_private_lan(ip) {
+        return Err(format!(
+            "XP_E2E_LAN_IP {ip} must be a non-loopback private or CGNAT IPv4 address"
+        ));
+    }
+    Ok(ip)
+}
+
+fn local_lan_ipv4() -> Result<Option<Ipv4Addr>, String> {
+    if let Ok(raw) = std::env::var("XP_E2E_LAN_IP") {
+        let ip = raw
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|err| format!("invalid XP_E2E_LAN_IP {raw:?}: {err}"))?;
+        return validate_lan_ipv4(ip).map(Some);
     }
     // Safety: `getifaddrs` returns a linked list valid until `freeifaddrs`.
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut list) != 0 {
-            return None;
+            return Ok(None);
         }
         let mut current = list;
         let mut chosen = None;
         while !current.is_null() {
             let ifa = &*current;
+            let required_flags = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
+            if ifa.ifa_flags as u32 & required_flags != required_flags {
+                current = ifa.ifa_next;
+                continue;
+            }
             if !ifa.ifa_addr.is_null() && i32::from((*ifa.ifa_addr).sa_family) == libc::AF_INET {
                 let sin = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_link_local() && is_private_lan(ip) {
+                if validate_lan_ipv4(ip).is_ok() {
                     chosen = Some(ip);
                     break;
                 }
@@ -72,7 +70,7 @@ fn local_lan_ipv4() -> Option<Ipv4Addr> {
             current = ifa.ifa_next;
         }
         libc::freeifaddrs(list);
-        chosen
+        Ok(chosen)
     }
 }
 
@@ -136,12 +134,12 @@ async fn fetch_through(addr: SocketAddr, origin_port: u16) -> io::Result<String>
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "proxy fetch timed out"))?
 }
 
-async fn assert_proxy_ok(addr: SocketAddr, origin_port: u16) {
+async fn assert_proxy_ok(addr: SocketAddr, origin_port: u16, expected: &str) {
     let body = fetch_through(addr, origin_port)
         .await
         .unwrap_or_else(|err| panic!("proxy fetch via {addr} failed: {err}"));
     assert!(
-        body.ends_with("origin-ok"),
+        body.ends_with(expected),
         "unexpected body via {addr}: {body}"
     );
 }
@@ -155,23 +153,40 @@ async fn assert_lan_blocked(addr: SocketAddr) {
 
 #[tokio::test]
 async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
-    let lan_ip = local_lan_ipv4().expect(
-        "LAN sharing E2E requires a private LAN IPv4 address; set XP_E2E_LAN_IP if unavailable",
-    );
+    // Loopback-only environments explicitly skip with a reason; CI may set
+    // XP_E2E_REQUIRE_LAN=1 to make the missing LAN interface fatal instead.
+    let lan_ip = match local_lan_ipv4() {
+        Ok(Some(ip)) => ip,
+        Ok(None) => {
+            if std::env::var("XP_E2E_REQUIRE_LAN").is_ok_and(|value| value == "1") {
+                panic!("XP_E2E_REQUIRE_LAN=1 requires a private LAN IPv4 address");
+            }
+            eprintln!(
+                "skipping LAN sharing E2E: no non-loopback private IPv4 interface; \
+                 set XP_E2E_LAN_IP"
+            );
+            return;
+        }
+        Err(err) => panic!("{err}"),
+    };
     println!("LAN sharing E2E using LAN peer address {lan_ip}");
 
     let dir = scratch_dir("global-lan");
-    let (origin_addr, origin_task) = spawn_echo_http_origin().await;
-    let (ss_addr, ss_task) = spawn_ss2022_server(Some(origin_addr)).await;
-    let [sys_port, port_a, port_b, port_c] = pick_free_ports::<4>();
-    let origin_port = origin_addr.port();
+    let (origin_a, origin_a_task) = spawn_http_origin(b"entry-a").await;
+    let (origin_b, origin_b_task) = spawn_http_origin(b"entry-b").await;
+    let (ss_a, ss_a_task) = spawn_ss2022_server(Some(origin_a)).await;
+    let (ss_b, ss_b_task) = spawn_ss2022_server(Some(origin_b)).await;
+    let [sys_port, port_a, port_b, port_c] = free_ports("0.0.0.0", 4)
+        .try_into()
+        .expect("exact port count");
+    let origin_port = origin_a.port();
 
     let path = dir.join("config.json");
     let session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.endpoints = vec![
-        ss_endpoint_named("ep-e2e-a", "Local-A", ss_addr),
-        ss_endpoint_named("ep-e2e-b", "Local-B", ss_addr),
+        ss_endpoint_named("ep-e2e-a", "Local-A", ss_a),
+        ss_endpoint_named("ep-e2e-b", "Local-B", ss_b),
     ];
     cfg.selected = "ep-e2e-a".to_owned();
     cfg.routing.mode = RoutingMode::Rule;
@@ -217,6 +232,12 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
         ("ap:ep-e2e-b", port_b),
         ("landing:🛬 Local", port_c),
     ];
+    let expected = [
+        (sys_port, "entry-a"),
+        (port_a, "entry-a"),
+        (port_b, "entry-b"),
+        (port_c, "entry-b"),
+    ];
     let loopback = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let lan = |port| SocketAddr::new(IpAddr::V4(lan_ip), port);
 
@@ -239,11 +260,11 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
             .expect("local inbound view");
         assert_eq!(entry.listening_addr, format!("127.0.0.1:{port}"));
     }
-    for port in [sys_port, port_a, port_b, port_c] {
-        assert_proxy_ok(loopback(port), origin_port).await;
+    for (port, body) in expected {
+        assert_proxy_ok(loopback(port), origin_port, body).await;
         assert_lan_blocked(lan(port)).await;
     }
-    assert!(session.snapshot_view(false).metrics.proxy_flows >= 3);
+    assert!(session.snapshot_view(false).metrics.proxy_flows >= 4);
 
     // 2. One switch turns both listener families into wildcard listeners and persists.
     session.disconnect().await;
@@ -274,9 +295,23 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
             .expect("local inbound view");
         assert_eq!(entry.listening_addr, format!("0.0.0.0:{port}"));
     }
-    for port in [sys_port, port_a, port_b, port_c] {
-        assert_proxy_ok(loopback(port), origin_port).await;
-        assert_proxy_ok(lan(port), origin_port).await;
+    for (port, body) in expected {
+        assert_proxy_ok(loopback(port), origin_port, body).await;
+        assert_proxy_ok(lan(port), origin_port, body).await;
+    }
+
+    // 2a. Multiple clients can share one local inbound port concurrently.
+    let mut clients = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let addr = lan(port_a);
+        clients.spawn(async move { fetch_through(addr, origin_port).await });
+    }
+    while let Some(result) = clients.join_next().await {
+        let body = result.expect("join").expect("concurrent fetch");
+        assert!(
+            body.ends_with("entry-a"),
+            "concurrent fetch returned unexpected body: {body}"
+        );
     }
 
     // 3. Turning the same switch off returns every listener to loopback-only.
@@ -307,13 +342,15 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
             .expect("local inbound view");
         assert_eq!(entry.listening_addr, format!("127.0.0.1:{port}"));
     }
-    for port in [sys_port, port_a, port_b, port_c] {
+    for (port, body) in expected {
         assert_lan_blocked(lan(port)).await;
-        assert_proxy_ok(loopback(port), origin_port).await;
+        assert_proxy_ok(loopback(port), origin_port, body).await;
     }
 
     session.disconnect().await;
-    origin_task.abort();
-    ss_task.abort();
+    origin_a_task.abort();
+    origin_b_task.abort();
+    ss_a_task.abort();
+    ss_b_task.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }

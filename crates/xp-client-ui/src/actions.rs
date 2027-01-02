@@ -36,9 +36,8 @@ pub(crate) fn refresh_async(
     tray: OptionalTray,
 ) {
     rt.spawn(async move {
-        let connecting = hooks
-            .is_connecting()
-            .unwrap_or_else(|| filters.lock().expect("filters").connecting);
+        let connecting = current_connecting(&hooks, &filters);
+        filters.lock().expect("filters").connecting = connecting;
         let view = session.lock().await.snapshot_view(connecting);
         filters.lock().expect("filters").vlan_overlay = hooks.vlan_host_overlay();
         dispatch_view(window, tray, filters, view);
@@ -49,7 +48,10 @@ fn set_connecting(filters: &Arc<Mutex<UiFilterState>>, connecting: bool) {
     filters.lock().expect("filters").connecting = connecting;
 }
 
-fn current_connecting(hooks: &Arc<dyn PlatformHooks>, filters: &Arc<Mutex<UiFilterState>>) -> bool {
+pub(crate) fn current_connecting(
+    hooks: &Arc<dyn PlatformHooks>,
+    filters: &Arc<Mutex<UiFilterState>>,
+) -> bool {
     hooks
         .is_connecting()
         .unwrap_or_else(|| filters.lock().expect("filters").connecting)
@@ -275,14 +277,21 @@ pub(crate) fn dispatch_view(
     window: slint::Weak<MainWindow>,
     tray: OptionalTray,
     filters: Arc<Mutex<UiFilterState>>,
-    view: SessionView,
+    mut view: SessionView,
 ) {
+    overlay_connecting(&mut view, &filters.lock().expect("filters"));
     #[cfg(not(target_os = "android"))]
     schedule_apply(window, tray, filters, view);
     #[cfg(target_os = "android")]
     {
         let _ = tray;
         schedule_apply_android(window, filters, view);
+    }
+}
+
+pub(crate) fn overlay_connecting(view: &mut SessionView, filters: &UiFilterState) {
+    if filters.connecting {
+        view.connecting = true;
     }
 }
 

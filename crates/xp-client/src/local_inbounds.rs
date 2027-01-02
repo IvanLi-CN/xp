@@ -23,14 +23,14 @@ pub struct LocalInboundEntry {
 /// Whether an endpoint is a current Access Point: a direct, non-chained egress entry.
 ///
 /// The protocol set is not fixed; any direct, non-chained egress endpoint is an Access Point.
-pub fn is_access_point(endpoint: &Endpoint) -> bool {
+fn is_access_point(endpoint: &Endpoint) -> bool {
     endpoint.server.dialer_proxy.is_none()
 }
 
 /// Whether a policy group is one of the current per-node `🛬 {base}` landing groups.
 ///
 /// The wildcard `🛬 *` is a notation for all such groups, never a literal group entry.
-pub fn is_landing_group(group: &ProxyGroup) -> bool {
+fn is_landing_group(group: &ProxyGroup) -> bool {
     !group.hidden && group.name.starts_with("🛬 ") && group.name != "🛬 *"
 }
 
@@ -198,31 +198,12 @@ pub fn mixed_listen_bind_addr(config: &ClientConfig) -> SocketAddr {
 
 /// Picks an OS-assigned system proxy port that conflicts with no local inbound entry.
 pub fn allocate_mixed_listen_port(config: &ClientConfig) -> Result<u16> {
-    let mut reserved = BTreeSet::new();
-    if let Some(ingress) = config.ingress.as_ref() {
-        reserved.insert(ingress.mixed_listen.port());
-        for entry in &ingress.local_inbounds {
-            if let Some(port) = entry.port {
-                reserved.insert(port);
-            }
-        }
-    }
     let bind_ip = match config.ingress.as_ref() {
         Some(ingress) if ingress.allow_lan => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         Some(ingress) => ingress.mixed_listen.ip(),
         None => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
-    for _ in 0..128 {
-        let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
-        let port = listener
-            .local_addr()
-            .context("system proxy local_addr")?
-            .port();
-        if port != 0 && !reserved.contains(&port) {
-            return Ok(port);
-        }
-    }
-    bail!("no available system proxy port")
+    allocate_port_for(config, bind_ip, "system proxy port")
 }
 
 /// Validates a system proxy port against local inbound entries and optionally the OS.
@@ -232,28 +213,13 @@ pub fn validate_mixed_listen_port(
     check_bind: bool,
 ) -> Result<()> {
     anyhow::ensure!(port != 0, "system proxy port is 0");
+    check_port_conflicts(config, port, None, false)?;
     let bind_ip = match config.ingress.as_ref() {
-        Some(ingress) => {
-            for entry in &ingress.local_inbounds {
-                anyhow::ensure!(
-                    entry.port != Some(port),
-                    "port {port} conflicts with entry '{}'",
-                    entry.key()
-                );
-            }
-            if ingress.allow_lan {
-                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-            } else {
-                ingress.mixed_listen.ip()
-            }
-        }
+        Some(ingress) if ingress.allow_lan => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        Some(ingress) => ingress.mixed_listen.ip(),
         None => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
-    if check_bind {
-        let addr = SocketAddr::new(bind_ip, port);
-        bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
-    }
-    Ok(())
+    validate_port_bind(bind_ip, port, check_bind)
 }
 
 /// Binds a TCP listener while rejecting an active listener on the same port.
@@ -358,57 +324,85 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
 
 /// Picks an OS-assigned port that is not reserved by the system proxy port or another entry.
 pub fn allocate_port(config: &ClientConfig) -> Result<u16> {
-    let mut reserved = BTreeSet::new();
-    if let Some(ingress) = config.ingress.as_ref() {
-        reserved.insert(ingress.mixed_listen.port());
-        for entry in &ingress.local_inbounds {
-            if let Some(port) = entry.port {
-                reserved.insert(port);
-            }
-        }
-    }
     let bind_ip = if allow_lan(config) {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
-    for _ in 0..128 {
-        let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
-        let port = listener
-            .local_addr()
-            .context("local inbound local_addr")?
-            .port();
-        if port != 0 && !reserved.contains(&port) {
-            return Ok(port);
-        }
-    }
-    bail!("no available local inbound port")
+    allocate_port_for(config, bind_ip, "local inbound port")
 }
 
 /// Validates a manually selected port against the configuration and optionally the OS.
 pub fn validate_port(config: &ClientConfig, key: &str, port: u16, check_bind: bool) -> Result<()> {
     anyhow::ensure!(port != 0, "local inbound port is 0");
+    check_port_conflicts(config, port, Some(key), true)?;
+    let bind_ip = if allow_lan(config) {
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    };
+    validate_port_bind(bind_ip, port, check_bind)
+}
+
+fn reserved_ports(config: &ClientConfig) -> BTreeSet<u16> {
+    let mut reserved = BTreeSet::new();
     if let Some(ingress) = config.ingress.as_ref() {
+        reserved.insert(ingress.mixed_listen.port());
+        reserved.extend(ingress.local_inbounds.iter().filter_map(|entry| entry.port));
+    }
+    reserved
+}
+
+fn allocate_port_for(config: &ClientConfig, bind_ip: IpAddr, label: &str) -> Result<u16> {
+    let reserved = reserved_ports(config);
+    for _ in 0..128 {
+        let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
+        let port = listener
+            .local_addr()
+            .with_context(|| format!("{label} local_addr"))?
+            .port();
+        if port != 0 && !reserved.contains(&port) {
+            return Ok(port);
+        }
+    }
+    bail!("no available {label}")
+}
+
+fn check_port_conflicts(
+    config: &ClientConfig,
+    port: u16,
+    skip_entry_key: Option<&str>,
+    check_mixed: bool,
+) -> Result<()> {
+    let Some(ingress) = config.ingress.as_ref() else {
+        return Ok(());
+    };
+    if check_mixed {
         anyhow::ensure!(
             port != ingress.mixed_listen.port(),
             "port {port} conflicts with local proxy port {}",
             ingress.mixed_listen.port()
         );
-        for entry in &ingress.local_inbounds {
-            if entry.key() == key {
-                continue;
-            }
-            anyhow::ensure!(
-                entry.port != Some(port),
-                "port {port} conflicts with entry '{}'",
-                entry.key()
-            );
+    }
+    for entry in &ingress.local_inbounds {
+        if skip_entry_key.is_some_and(|key| entry.key() == key) {
+            continue;
         }
+        anyhow::ensure!(
+            entry.port != Some(port),
+            "port {port} conflicts with entry '{}'",
+            entry.key()
+        );
     }
-    if check_bind {
-        let addr = bind_addr(port, allow_lan(config));
-        bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
+    Ok(())
+}
+
+fn validate_port_bind(bind_ip: IpAddr, port: u16, check_bind: bool) -> Result<()> {
+    if !check_bind {
+        return Ok(());
     }
+    let addr = SocketAddr::new(bind_ip, port);
+    bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
     Ok(())
 }
 
@@ -522,6 +516,7 @@ mod tests {
             group("🛬 us3", &["ep-r"], false),
             group("🔒 落地", &["🛬 us3"], false),
             group("🤯 落地", &["ep-r"], true),
+            group("🛬 hidden", &["ep-r"], true),
             group("🛬 *", &["ep-r"], false),
             group("🛬 hk2", &[], false),
         ];
@@ -737,31 +732,54 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_inbound_explicit_endpoint_is_strictly_required_in_direct_mode() {
+    async fn unresolved_local_inbound_access_point_is_isolated_in_direct_mode() {
         let mut cfg = config();
+        cfg.dns.upstream = "127.0.0.1:9".into();
         let mut bad = endpoint("ep-bad", "us3-bad", ss(), None);
-        bad.server.address = "not-a-host-port".into();
-        cfg.endpoints = vec![bad];
-        cfg.selected = "ep-bad".into();
+        bad.server.address = "bad.invalid:443".into();
+        cfg.endpoints = vec![endpoint("ep-good", "us3-good", ss(), None), bad];
+        cfg.selected = "ep-good".into();
         cfg.routing.mode = crate::routing::RoutingMode::Direct;
-        cfg.ingress
-            .as_mut()
-            .unwrap()
-            .local_inbounds
-            .push(LocalInboundConfig {
+        cfg.ingress.as_mut().unwrap().local_inbounds.extend([
+            LocalInboundConfig {
                 target: LocalInboundTarget::AccessPoint {
                     endpoint_id: "ep-bad".into(),
                     name: "us3-bad".into(),
                 },
                 enabled: true,
                 port: Some(45672),
-            });
-        let err =
-            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
-                .await
-                .err()
-                .expect("invalid explicit local inbound endpoint must fail");
-        assert!(format!("{err:#}").contains("ep-bad"), "{err:#}");
+            },
+            LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "ep-good".into(),
+                    name: "us3-good".into(),
+                },
+                enabled: true,
+                port: Some(45674),
+            },
+        ]);
+        let protector = xp_transport::socket_protector_fn(|_, _| Ok(()));
+        let snapshot = crate::config::build_routing_snapshot_with_protector(
+            &cfg,
+            crate::profile::ResourceProfile::Soft,
+            None,
+            Some(protector),
+        )
+        .await
+        .expect("unresolved local inbound endpoint must not fail the snapshot");
+        assert!(
+            !snapshot.pools.contains_key("ep-bad"),
+            "unresolved endpoint must have no pool"
+        );
+        assert!(
+            snapshot.pools.contains_key("ep-good"),
+            "other endpoints must still be pooled"
+        );
+        assert!(
+            snapshot
+                .pinned_target_error(&PolicyTarget::Endpoint("ep-bad".into()))
+                .is_some()
+        );
     }
 
     #[tokio::test]
@@ -795,6 +813,9 @@ mod tests {
     #[test]
     fn rebind_after_time_wait_and_reject_active_listener() {
         let listener = bind_listener("127.0.0.1:0".parse().expect("addr")).expect("bind");
+        listener
+            .set_nonblocking(false)
+            .expect("blocking accept for test");
         let port = listener.local_addr().expect("local_addr").port();
         let client = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
         let (accepted, _) = listener.accept().expect("accept");

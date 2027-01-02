@@ -59,8 +59,9 @@
   （随连接/进程退出 `CFRelease` 自动撤除），仅在 `recover_stale()` 保留旧版
   `dns-snapshot.json` 恢复兼容；所有 `route -n delete` 均经 `delete_owned_split_route` 先通过
   `route -n get` 校验归属 `10.0.0.1`/自身 `utun`（规避 macOS BSD `route delete` 忽略不匹配
-  网关误删他人分流路由）并移除错误的 `lo0` 主机路由；`TUN Mode` 下同步尽力监听
-  `127.0.0.1:7890`（不启系统代理）保持既有代理客户端连续性；`helper_install.rs` 自动检测已
+  网关误删他人分流路由）并移除错误的 `lo0` 主机路由；`TUN Mode` 下按 `ingress.mixed_listen`
+  监听兼容本地代理（默认 `127.0.0.1:7890`，开启 LAN Sharing 时为 IPv4 通配；不启系统代理），
+  bind/attach 失败会报错并回滚 TUN 连接；`helper_install.rs` 自动检测已
   安装 helper 二进制差异并在启动 `TUN Mode` 时提示升级，`xp-client-ui` 在切换期间锁定菜单并
   强制重同步原生 `CheckMenuItem` 勾选态、任意失败步骤回退并恢复原已连接模式；
   `--install-tun-helper`/`--tun-helper-status` 与 `scripts/macos/{install,uninstall}-tun-helper.sh`
@@ -319,8 +320,9 @@
   未向 `utun` 发任何 `:53` 包；新增 `crates/xp-client-macos/src/macos_dns.rs` 通过
   `SCDynamicStoreAddTemporaryValue` 注册非作用域临时通配解析器，并保留旧版
   `dns-snapshot.json` 的 `recover_stale()` 兼容清理。（3）`Netstack::new` 补充默认路由以回传
-  非 `10.0.0.0/30` 源 IP 流量，`xp-client-desktop` 在 `TUN Mode` 尽力保留 `127.0.0.1:7890`
-  回环监听，`helper_install.rs` 支持二进制差异自动提示升级。（4）`resolve_host_protected`
+  非 `10.0.0.0/30` 源 IP 流量，`xp-client-desktop` 在 `TUN Mode` 按配置的 `mixed_listen`
+  保留兼容本地代理监听（bind/attach 失败会报错并回滚），`helper_install.rs` 支持二进制差异自动
+  提示升级。（4）`resolve_host_protected`
   改为并发查询 `A`/`AAAA` 并在 `A` 非空返回时即时短路（消除 `AAAA` 超时导致的约 `9s` 停滞），
   `tray.slint`/`apply.rs`/`actions.rs` 在切换中禁用变更项、强制重同步 `CheckMenuItem`
   勾选态并在任意切换失败时回退重连原模式。

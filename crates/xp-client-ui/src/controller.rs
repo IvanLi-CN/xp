@@ -61,6 +61,7 @@ pub struct UiFilterState {
     pub recovery_text: String,
     pub recovery_action: String,
     pub connecting: bool,
+    pub mixed_listen_edit_generation: u64,
     pub close_to_tray: bool,
     pub hide_dock_icon: bool,
     pub launch_at_login: bool,
@@ -328,6 +329,7 @@ impl UiController {
                     let connecting = h
                         .is_connecting()
                         .unwrap_or_else(|| f.lock().expect("filters").connecting);
+                    f.lock().expect("filters").connecting = connecting;
                     let view = guard.snapshot_view(connecting);
                     drop(guard);
                     f.lock().expect("filters").vlan_overlay = h.vlan_host_overlay();

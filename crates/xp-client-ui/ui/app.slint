@@ -148,6 +148,7 @@ export component MainWindow inherits Window {
     callback toggle-low-memory();
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
+    callback begin-mixed-listen-edit();
     callback save-mixed-listen-port(string);
     callback randomize-mixed-listen-port();
     callback toggle-lan-sharing();
@@ -295,6 +296,7 @@ export component MainWindow inherits Window {
         toggle-low-memory => { root.toggle-low-memory(); }
         save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
         copy-proxy-cmd => { root.copy-proxy-cmd(); }
+        begin-mixed-listen-edit => { root.begin-mixed-listen-edit(); }
         save-mixed-listen-port(port) => { root.save-mixed-listen-port(port); }
         randomize-mixed-listen-port => { root.randomize-mixed-listen-port(); }
         toggle-lan-sharing => { root.toggle-lan-sharing(); }

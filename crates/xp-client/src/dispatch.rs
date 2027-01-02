@@ -149,6 +149,34 @@ impl RoutingSnapshot {
         self.resolve_policy_decision(target)
     }
 
+    /// Reports why a listener-bound target cannot currently serve, without touching health.
+    pub fn pinned_target_error(&self, target: &PolicyTarget) -> Option<String> {
+        match target {
+            PolicyTarget::Endpoint(id) => self.endpoint_pool_error(id),
+            PolicyTarget::Proxy => self.selected_endpoint.as_deref().map_or_else(
+                || Some("target unavailable: no selected endpoint".to_owned()),
+                |id| self.endpoint_pool_error(id),
+            ),
+            PolicyTarget::Group(_) => match self.rules.resolve_readonly(target) {
+                ResolvedTarget::Endpoint(id) => self.endpoint_pool_error(&id),
+                ResolvedTarget::Proxy => self.selected_endpoint.as_deref().map_or_else(
+                    || Some("target unavailable: no selected endpoint".to_owned()),
+                    |id| self.endpoint_pool_error(id),
+                ),
+                ResolvedTarget::Reject => {
+                    Some("target unavailable: policy resolves to reject".to_owned())
+                }
+                ResolvedTarget::Direct => None,
+            },
+            PolicyTarget::Direct | PolicyTarget::Reject => None,
+        }
+    }
+
+    fn endpoint_pool_error(&self, id: &str) -> Option<String> {
+        (!self.pools.contains_key(id))
+            .then(|| format!("target unavailable: endpoint {id} has no active pool"))
+    }
+
     /// Evaluates rules with controlled lazy DNS resolution for non-`no-resolve` IP/GEOIP rules.
     pub async fn decide_async<F, Fut>(
         &self,

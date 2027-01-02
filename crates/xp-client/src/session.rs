@@ -345,7 +345,7 @@ impl ClientSession {
         }
     }
 
-    /// Attaches a pre-bound loopback mixed proxy listener to the active runtime.
+    /// Attaches a pre-bound loopback or LAN-shared mixed proxy listener to the active runtime.
     pub fn attach_local_proxy(
         &self,
         listener: std::net::TcpListener,

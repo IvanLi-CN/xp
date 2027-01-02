@@ -17,6 +17,8 @@ component PortEditor inherits Rectangle {
     callback save();
     callback cancel();
 
+    init => { input.focus(); }
+
     width: 126px;
     height: 28px;
     border-radius: 8px;
@@ -135,6 +137,7 @@ export component SettingsView inherits Rectangle {
     callback toggle-low-memory();
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
+    callback begin-mixed-listen-edit();
     callback save-mixed-listen-port(string);
     callback randomize-mixed-listen-port();
     callback toggle-lan-sharing();
@@ -465,6 +468,7 @@ export component SettingsView inherits Rectangle {
                                                 }
                                                 mixed-port-ta := TouchArea {
                                                     clicked => {
+                                                        root.begin-mixed-listen-edit();
                                                         root.mixed-listen-editing = true;
                                                         root.mixed-listen-port-draft =
                                                             root.mixed-listen-port-text;
@@ -485,6 +489,7 @@ export component SettingsView inherits Rectangle {
                                                 }
                                                 mixed-edit-ta := TouchArea {
                                                     clicked => {
+                                                        root.begin-mixed-listen-edit();
                                                         root.mixed-listen-editing = true;
                                                         root.mixed-listen-port-draft =
                                                             root.mixed-listen-port-text;

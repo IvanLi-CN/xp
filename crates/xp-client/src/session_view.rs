@@ -450,7 +450,9 @@ pub fn build_session_view(inputs: ViewInputs<'_>) -> SessionView {
 }
 
 fn local_inbound_error_text(error: &str) -> String {
-    if error.contains("unavailable")
+    if error.contains("target unavailable") {
+        "目标不可用，已停止服务".to_owned()
+    } else if error.contains("unavailable")
         || error.contains("Address already in use")
         || error.contains("bind local inbound")
     {

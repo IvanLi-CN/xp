@@ -1,7 +1,7 @@
 //! Preference, subscription, and onboarding callbacks split out of `controller.rs`.
 
 use crate::MainWindow;
-use crate::actions::{OptionalTray, dispatch_view, toast_on_ui};
+use crate::actions::{OptionalTray, current_connecting, dispatch_view, toast_on_ui};
 use crate::controller::UiFilterState;
 use crate::platform::PlatformHooks;
 use std::sync::{Arc, Mutex};
@@ -164,16 +164,21 @@ fn bind_local_inbound_callbacks(
     }
 }
 
+pub(crate) fn mixed_listen_edit_current(filters: &UiFilterState, generation: u64) -> bool {
+    filters.mixed_listen_edit_generation == generation
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum MixedListenChange {
     SetPort(u16),
     Randomize,
-    SetAllowLan(bool),
+    ToggleAllowLan,
 }
 
 pub(crate) async fn apply_mixed_listen_change(
     session: &Arc<AsyncMutex<ClientSession>>,
     hooks: &Arc<dyn PlatformHooks>,
+    filters: Option<&Arc<Mutex<UiFilterState>>>,
     change: MixedListenChange,
 ) -> anyhow::Result<u16> {
     let mut guard = session.lock().await;
@@ -184,7 +189,7 @@ pub(crate) async fn apply_mixed_listen_change(
     let (target_port, target_allow_lan) = match change {
         MixedListenChange::SetPort(port) => (port, prev_allow_lan),
         MixedListenChange::Randomize => (guard.pick_mixed_listen_port()?, prev_allow_lan),
-        MixedListenChange::SetAllowLan(allow_lan) => (prev_port, allow_lan),
+        MixedListenChange::ToggleAllowLan => (prev_port, !prev_allow_lan),
     };
     if target_port == prev_port && target_allow_lan == prev_allow_lan {
         return Ok(prev_port);
@@ -234,6 +239,10 @@ pub(crate) async fn apply_mixed_listen_change(
             }
         }
     }
+    if let Some(filters) = filters {
+        let connecting = hooks.is_connecting().unwrap_or(false);
+        filters.lock().expect("filters").connecting = connecting;
+    }
     match result {
         Ok(()) => Ok(guard.mixed_listen().port()),
         Err(err) => Err(err),
@@ -250,6 +259,12 @@ fn bind_system_proxy_inbound_callbacks(
     tray_weak: OptionalTray,
 ) {
     {
+        let f = Arc::clone(&filters);
+        window.on_begin_mixed_listen_edit(move || {
+            f.lock().expect("filters").mixed_listen_edit_generation += 1;
+        });
+    }
+    {
         let (s, r, h, f, w, t) = (
             Arc::clone(&session),
             rt.clone(),
@@ -260,6 +275,7 @@ fn bind_system_proxy_inbound_callbacks(
         );
         window.on_save_mixed_listen_port(move |raw| {
             let raw = raw.to_string();
+            let generation = f.lock().expect("filters").mixed_listen_edit_generation;
             let s = Arc::clone(&s);
             let h = Arc::clone(&h);
             let f = Arc::clone(&f);
@@ -274,17 +290,31 @@ fn bind_system_proxy_inbound_callbacks(
                     .ok_or_else(|| anyhow::anyhow!("端口必须是 1-65535 的数字"));
                 let res = match parsed {
                     Ok(port) => {
-                        apply_mixed_listen_change(&s, &h, MixedListenChange::SetPort(port)).await
+                        apply_mixed_listen_change(
+                            &s,
+                            &h,
+                            Some(&f),
+                            MixedListenChange::SetPort(port),
+                        )
+                        .await
                     }
                     Err(err) => Err(err),
                 };
-                let view = s.lock().await.snapshot_view(false);
+                let connecting = current_connecting(&h, &f);
+                f.lock().expect("filters").connecting = connecting;
+                let view = s.lock().await.snapshot_view(connecting);
+                let f_clear = Arc::clone(&f);
                 dispatch_view(w.clone(), t, f, view);
                 match res {
                     Ok(port) => {
                         let w_clear = w.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(win) = w_clear.upgrade() {
+                            if let Some(win) = w_clear.upgrade()
+                                && mixed_listen_edit_current(
+                                    &f_clear.lock().expect("filters"),
+                                    generation,
+                                )
+                            {
                                 win.set_mixed_listen_editing(false);
                                 win.set_mixed_listen_port_draft("".into());
                             }
@@ -312,8 +342,11 @@ fn bind_system_proxy_inbound_callbacks(
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
-                let res = apply_mixed_listen_change(&s, &h, MixedListenChange::Randomize).await;
-                let view = s.lock().await.snapshot_view(false);
+                let res =
+                    apply_mixed_listen_change(&s, &h, Some(&f), MixedListenChange::Randomize).await;
+                let connecting = current_connecting(&h, &f);
+                f.lock().expect("filters").connecting = connecting;
+                let view = s.lock().await.snapshot_view(connecting);
                 dispatch_view(w.clone(), t, f, view);
                 match res {
                     Ok(port) => toast_on_ui(w, &format!("已随机分配系统代理端口 {port}")),
@@ -338,14 +371,16 @@ fn bind_system_proxy_inbound_callbacks(
             let w = w.clone();
             let t = t.clone();
             r.spawn(async move {
-                let allow_lan = s.lock().await.snapshot_view(false).allow_lan;
                 let res =
-                    apply_mixed_listen_change(&s, &h, MixedListenChange::SetAllowLan(!allow_lan))
+                    apply_mixed_listen_change(&s, &h, Some(&f), MixedListenChange::ToggleAllowLan)
                         .await;
-                let view = s.lock().await.snapshot_view(false);
+                let connecting = current_connecting(&h, &f);
+                f.lock().expect("filters").connecting = connecting;
+                let view = s.lock().await.snapshot_view(connecting);
+                let allow_lan = view.allow_lan;
                 dispatch_view(w.clone(), t, f, view);
                 match res {
-                    Ok(_) if !allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
+                    Ok(_) if allow_lan => toast_on_ui(w, "已开启局域网共享（无认证）"),
                     Ok(_) => toast_on_ui(w, "已关闭局域网共享"),
                     Err(err) => toast_on_ui(w, &format!("切换局域网共享失败：{err}")),
                 }

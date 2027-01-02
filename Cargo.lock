@@ -10285,6 +10285,7 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.12",
  "xp-proxy-core",
+ "xp-test-ports",
  "xp-transport",
 ]
 
@@ -10331,6 +10332,7 @@ dependencies = [
  "slint-build",
  "tokio",
  "xp-client",
+ "xp-test-ports",
  "xp-transport",
 ]
 
@@ -10416,6 +10418,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "xp-test-ports"
+version = "0.2.0"
 
 [[package]]
 name = "xp-transport"

@@ -1,42 +1,7 @@
 use super::tests::{ScratchDir, VALID_PROJECTION};
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
-fn next_local_port_candidate() -> u16 {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
-    // Stay below the OS ephemeral range so proxy dials cannot grab the chosen port.
-    32000 + (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
-}
-
-fn free_local_port_excluding(excluded: &[u16]) -> u16 {
-    for _ in 0..1000 {
-        let port = next_local_port_candidate();
-        if excluded.contains(&port) {
-            continue;
-        }
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port))
-            && listener.local_addr().is_ok_and(|addr| addr.port() == port)
-        {
-            return port;
-        }
-    }
-    panic!("no free port in 32000..33000 excluding {excluded:?}");
-}
-
-fn occupy_local_port_excluding(excluded: &[u16]) -> (std::net::TcpListener, u16) {
-    for _ in 0..1000 {
-        let port = next_local_port_candidate();
-        if excluded.contains(&port) {
-            continue;
-        }
-        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port))
-            && listener.local_addr().is_ok_and(|addr| addr.port() == port)
-        {
-            return (listener, port);
-        }
-    }
-    panic!("no occupiable port in 32000..33000 excluding {excluded:?}");
-}
+use xp_test_ports::{free_port, occupy_port};
 
 fn local_inbound_entry<'a>(
     view: &'a crate::session_view::SessionView,
@@ -144,7 +109,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         port.to_string()
     );
 
-    let mixed_port = free_local_port_excluding(&[port, landing_port]);
+    let mixed_port = free_port("127.0.0.1", &[port, landing_port]);
     session.set_mixed_listen_port(mixed_port).await.unwrap();
     session.set_allow_lan(true).await.unwrap();
     let view = session.snapshot_view(false);
@@ -162,7 +127,7 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         port.to_string()
     );
 
-    let (occupied, occupied_port) = occupy_local_port_excluding(&[port, landing_port, mixed_port]);
+    let (occupied, occupied_port) = occupy_port("127.0.0.1", &[port, landing_port, mixed_port]);
     let err = session
         .set_local_inbound_port("ap:ep-ss-1", occupied_port)
         .await
@@ -205,8 +170,10 @@ async fn local_inbound_config_lifecycle_and_target_retention() {
         random_port.to_string()
     );
 
-    let edited_port =
-        free_local_port_excluding(&[port, landing_port, random_port, occupied_port, mixed_port]);
+    let edited_port = free_port(
+        "127.0.0.1",
+        &[port, landing_port, random_port, occupied_port, mixed_port],
+    );
     session
         .set_local_inbound_port("ap:ep-ss-1", edited_port)
         .await
@@ -281,7 +248,7 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
     assert_eq!(view.mixed_listen.port(), initial_port);
     assert!(!view.allow_lan);
 
-    let new_port = free_local_port_excluding(&[initial_port]);
+    let new_port = free_port("127.0.0.1", &[initial_port]);
     session.set_mixed_listen_port(new_port).await.unwrap();
     assert_eq!(session.mixed_listen().port(), new_port);
     let reloaded = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
@@ -307,7 +274,7 @@ async fn system_proxy_inbound_port_and_lan_lifecycle() {
     assert!(err.to_string().contains("conflicts"), "{err}");
     assert_eq!(session.mixed_listen().port(), new_port);
 
-    let (occupied_listener, occupied_port) = occupy_local_port_excluding(&[new_port, local_port]);
+    let (occupied_listener, occupied_port) = occupy_port("127.0.0.1", &[new_port, local_port]);
     let err = session
         .set_mixed_listen_port(occupied_port)
         .await
@@ -338,7 +305,7 @@ async fn system_proxy_ipv6_loopback_survives_port_change_until_lan_enabled() {
     let dir = ScratchDir::new("system-proxy-ipv6");
     let path = dir.config_path();
     let mut session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
-    let initial = free_local_port_excluding(&[]);
+    let initial = free_port("127.0.0.1", &[]);
     session
         .update_ingress_prefs(|ingress| {
             ingress.mixed_listen = format!("[::1]:{initial}").parse().unwrap();
@@ -348,7 +315,7 @@ async fn system_proxy_ipv6_loopback_survives_port_change_until_lan_enabled() {
         session.mixed_bind_addr(),
         format!("[::1]:{initial}").parse::<SocketAddr>().unwrap()
     );
-    let next = free_local_port_excluding(&[initial]);
+    let next = free_port("127.0.0.1", &[initial]);
     session.set_mixed_listen_port(next).await.unwrap();
     assert_eq!(
         session.mixed_bind_addr(),

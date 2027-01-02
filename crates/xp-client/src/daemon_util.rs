@@ -1,6 +1,7 @@
 //! Configuration redaction and restart-required helpers used by the daemon API.
 
 use crate::config::{ClientConfig, Endpoint, ProjectionState, TransportConfig, validate_server};
+use crate::ingress_config::{LocalInboundConfig, LocalInboundTarget};
 use crate::policy_groups::{GroupType, ProxyGroup};
 use crate::routing::{RoutingMode, RuleProvider, RuleProviderBehavior};
 #[cfg(target_os = "linux")]
@@ -119,6 +120,7 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
     let mut new_by_key = BTreeMap::new();
     let mut new_by_name = BTreeMap::new();
     let mut new_ids = BTreeSet::new();
+    let mut new_names = BTreeMap::new();
     let new_groups: BTreeSet<String> = config
         .routing
         .proxy_groups
@@ -134,6 +136,7 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
             .entry(endpoint.name.clone())
             .or_insert_with(|| endpoint.id.clone());
         new_ids.insert(endpoint.id.clone());
+        new_names.insert(endpoint.id.clone(), endpoint.name.clone());
     }
     let map = |value: &str| -> Option<String> {
         if new_ids.contains(value) {
@@ -219,6 +222,48 @@ pub(crate) fn remap_endpoint_references(config: &mut ClientConfig, old_endpoints
         &new_ids,
         &map,
     );
+    if let Some(ingress) = &mut config.ingress {
+        remap_local_inbound_targets(&mut ingress.local_inbounds, &new_ids, &new_names, &map);
+    }
+}
+
+fn remap_local_inbound_targets(
+    entries: &mut Vec<LocalInboundConfig>,
+    new_ids: &BTreeSet<String>,
+    new_names: &BTreeMap<String, String>,
+    map: &impl Fn(&str) -> Option<String>,
+) {
+    let mut dedup: BTreeMap<String, LocalInboundConfig> = BTreeMap::new();
+    for mut entry in std::mem::take(entries) {
+        if let LocalInboundTarget::AccessPoint { endpoint_id, name } = &mut entry.target {
+            let mapped = if new_ids.contains(endpoint_id.as_str()) {
+                Some(endpoint_id.clone())
+            } else {
+                map(endpoint_id)
+                    .filter(|id| new_ids.contains(id))
+                    .or_else(|| map(name).filter(|id| new_ids.contains(id)))
+            };
+            if let Some(new_id) = mapped {
+                if let Some(new_name) = new_names.get(&new_id) {
+                    *name = new_name.clone();
+                }
+                *endpoint_id = new_id;
+            }
+        }
+        let key = entry.key();
+        match dedup.get_mut(&key) {
+            Some(existing) => {
+                existing.enabled |= entry.enabled;
+                if existing.port.is_none() {
+                    existing.port = entry.port;
+                }
+            }
+            None => {
+                dedup.insert(key, entry);
+            }
+        }
+    }
+    *entries = dedup.into_values().collect();
 }
 
 fn remap_local_rule_targets(

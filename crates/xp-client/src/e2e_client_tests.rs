@@ -183,7 +183,9 @@ fn query_question_end(msg: &[u8]) -> Option<usize> {
     None
 }
 
-pub(super) async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_http_origin(
+    body: &'static [u8],
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let addr = listener.local_addr().expect("origin addr");
     let task = tokio::spawn(async move {
@@ -195,7 +197,6 @@ pub(super) async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHa
                 let mut buf = [0u8; 512];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 if n > 0 {
-                    let body = b"origin-ok";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -208,6 +209,10 @@ pub(super) async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHa
         }
     });
     (addr, task)
+}
+
+pub(super) async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_http_origin(b"origin-ok").await
 }
 
 #[tokio::test]
