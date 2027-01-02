@@ -1,46 +1,25 @@
 use super::*;
-use crate::config::{ClientConfig, DnsConfig, LimitsConfig, TunConfig, build_routing_snapshot};
+use crate::config::{ClientConfig, DnsConfig, build_routing_snapshot};
 use crate::profile::ResourceProfile;
-use crate::routing::{PolicyTarget, RoutingConfig, RoutingMode};
+use crate::routing::{PolicyTarget, RoutingMode};
 use crate::test_support::{
-    NoopProtector, answer_server, echo_origin as echo_server, http_origin, spawn_dns,
+    NoopProtector, answer_server, config_with_mode, echo_origin as echo_server, http_origin,
+    spawn_dns,
 };
 use std::sync::atomic::AtomicUsize;
 
 fn direct_config(rules: Vec<String>, mode: RoutingMode) -> ClientConfig {
-    ClientConfig {
-        schema_version: 1,
-        wan_iface: None,
-        tun: TunConfig {
-            name: "xp0".into(),
-            mtu: 1420,
-        },
-        limits: LimitsConfig {
-            max_connections: 256,
-            tcp_buffer_kib: 8,
-        },
-        dns: DnsConfig {
+    let mut config = config_with_mode(
+        DnsConfig {
             cache_max_size: 128,
             ..DnsConfig::default()
         },
-        sniffer: Default::default(),
-        diagnostics: Default::default(),
-        server: None,
-        endpoints: Vec::new(),
-        selected: String::new(),
-        subscription: None,
-        projection: None,
-        reality_private_key: None,
-        vlan_peer_private_key: None,
-        vlan_peer_name: None,
-        vlan_mounts: std::collections::BTreeMap::new(),
-        ingress: None,
-        routing: RoutingConfig {
-            mode,
-            rules,
-            ..Default::default()
-        },
-    }
+        Default::default(),
+        rules,
+        mode,
+    );
+    config.limits.max_connections = 256;
+    config
 }
 
 async fn start_proxy(cfg: &ClientConfig) -> (LocalProxyHandle, Arc<Metrics>) {
@@ -486,43 +465,12 @@ async fn spawn_counting_tcp_a_dns(ip: std::net::Ipv4Addr) -> (SocketAddr, Arc<At
         while let Ok((mut stream, _)) = listener.accept().await {
             let q = Arc::clone(&q_bg);
             tokio::spawn(async move {
-                let mut len_buf = [0u8; 2];
-                if stream.read_exact(&mut len_buf).await.is_err() {
-                    return;
+                if crate::test_support::serve_dns_tcp_query(&mut stream, IpAddr::V4(ip))
+                    .await
+                    .is_ok()
+                {
+                    q.fetch_add(1, Ordering::SeqCst);
                 }
-                let qlen = usize::from(u16::from_be_bytes(len_buf));
-                let mut buf = vec![0u8; qlen];
-                if stream.read_exact(&mut buf).await.is_err() {
-                    return;
-                }
-                q.fetch_add(1, Ordering::SeqCst);
-                if buf.len() < 12 {
-                    return;
-                }
-                let mut pos = 12usize;
-                while pos < buf.len() && buf[pos] != 0 {
-                    pos += 1 + usize::from(buf[pos]);
-                }
-                if pos + 5 > buf.len() {
-                    return;
-                }
-                let qtype = u16::from_be_bytes([buf[pos + 1], buf[pos + 2]]);
-                let qend = pos + 5;
-                let mut resp = Vec::with_capacity(qend + 16);
-                resp.extend_from_slice(&buf[..2]);
-                resp.extend_from_slice(&0x8180u16.to_be_bytes());
-                resp.extend_from_slice(&1u16.to_be_bytes());
-                resp.extend_from_slice(&(if qtype == 1 { 1u16 } else { 0u16 }).to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                resp.extend_from_slice(&0u16.to_be_bytes());
-                resp.extend_from_slice(&buf[12..qend]);
-                if qtype == 1 {
-                    resp.extend_from_slice(&[0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
-                    resp.extend_from_slice(&ip.octets());
-                }
-                let frame_len = (resp.len() as u16).to_be_bytes();
-                let _ = stream.write_all(&frame_len).await;
-                let _ = stream.write_all(&resp).await;
             });
         }
     });

@@ -14,7 +14,7 @@ use crate::metrics::Metrics;
 use crate::netstack_device::{QueueDevice, Ring, sniff_tcp};
 use crate::packet_io::PacketIo;
 use crate::routing::{FlowContext, ResolvedTarget};
-use crate::sniff::{SniffReadOutcome, sniff_stream_prefix};
+use crate::sniff::{SniffReadOutcome, sniff_failure_key, sniff_stream_prefix};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::socket::udp::UdpMetadata;
 use smoltcp::socket::{tcp, udp};
@@ -687,7 +687,7 @@ async fn pump_flow(
         inbound: "TUN",
         process: None,
     };
-    let sniff_key = domain.clone().unwrap_or_else(|| target.host.clone());
+    let sniff_key = sniff_failure_key(domain.as_deref(), dest_ip, &target.host);
     let sniff_planned = resolver.should_sniff(src, dest_ip, target.port)
         && !resolver.sniff_failure_skipped(&sniff_key);
     let initial_decision = snapshot.decide_routed(&context);

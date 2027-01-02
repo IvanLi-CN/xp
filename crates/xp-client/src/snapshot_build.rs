@@ -533,7 +533,12 @@ async fn direct_dns_upstream(
     {
         return Ok(address);
     }
-    Ok(fallback_bootstrap_addr(config).unwrap_or(fallback))
+    Ok(config
+        .dns
+        .default_nameserver
+        .iter()
+        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+        .unwrap_or(fallback))
 }
 
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].

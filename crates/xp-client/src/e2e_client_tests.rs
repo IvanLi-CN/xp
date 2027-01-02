@@ -100,7 +100,11 @@ async fn spawn_ss2022_server(
                         if ip_addr.ip() == IpAddr::V4(Ipv4Addr::from(FAKE_DNS_IP))
                             && ip_addr.port() == 53 =>
                     {
-                        let _ = serve_mock_dns_tcp(&mut session).await;
+                        let _ = crate::test_support::serve_dns_tcp_query(
+                            &mut session,
+                            IpAddr::V4(Ipv4Addr::from(FAKE_ORIGIN_IP)),
+                        )
+                        .await;
                     }
                     SsAddress::Ip(ip_addr)
                         if ip_addr.ip() == IpAddr::V4(Ipv4Addr::from(FAKE_ORIGIN_IP))
@@ -149,49 +153,6 @@ async fn spawn_ss2022_server(
         }
     });
     (addr, task)
-}
-
-async fn serve_mock_dns_tcp<S>(stream: &mut S) -> io::Result<()>
-where
-    S: AsyncReadExt + AsyncWriteExt + Unpin,
-{
-    let mut len_buf = [0u8; 2];
-    stream.read_exact(&mut len_buf).await?;
-    let qlen = usize::from(u16::from_be_bytes(len_buf));
-    let mut query = vec![0u8; qlen];
-    stream.read_exact(&mut query).await?;
-    let qend = query_question_end(&query).ok_or_else(|| io::Error::other("bad dns query"))?;
-    let mut resp = Vec::with_capacity(qend + 16);
-    resp.extend_from_slice(&query[..2]);
-    resp.extend_from_slice(&0x8180u16.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes());
-    resp.extend_from_slice(&1u16.to_be_bytes());
-    resp.extend_from_slice(&0u16.to_be_bytes());
-    resp.extend_from_slice(&0u16.to_be_bytes());
-    resp.extend_from_slice(&query[12..qend]);
-    resp.extend_from_slice(&[0xC0, 0x0C]);
-    resp.extend_from_slice(&1u16.to_be_bytes()); // A
-    resp.extend_from_slice(&1u16.to_be_bytes()); // IN
-    resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
-    resp.extend_from_slice(&4u16.to_be_bytes());
-    resp.extend_from_slice(&FAKE_ORIGIN_IP);
-    let rlen = (resp.len() as u16).to_be_bytes();
-    stream.write_all(&rlen).await?;
-    stream.write_all(&resp).await?;
-    stream.flush().await?;
-    Ok(())
-}
-
-fn query_question_end(msg: &[u8]) -> Option<usize> {
-    let mut pos = 12usize;
-    while pos < msg.len() {
-        let len = usize::from(msg[pos]);
-        if len == 0 {
-            return (pos + 5 <= msg.len()).then_some(pos + 5);
-        }
-        pos += 1 + len;
-    }
-    None
 }
 
 #[tokio::test]

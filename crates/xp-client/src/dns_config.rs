@@ -422,7 +422,7 @@ pub(crate) fn parse_dns_server(field: &str, raw: &str) -> Result<ParsedDnsServer
         );
     }
     let (host, port) =
-        split_server_host_port(rest).with_context(|| format!("{field} {raw} is not host:port"))?;
+        super::split_host_port(rest).with_context(|| format!("{field} {raw} is not host:port"))?;
     anyhow::ensure!(port != 0, "{field} {raw} has port 0");
     let host = host.trim().to_owned();
     anyhow::ensure!(!host.is_empty(), "{field} {raw} has no host");
@@ -451,20 +451,6 @@ pub(crate) fn parse_dns_server(field: &str, raw: &str) -> Result<ParsedDnsServer
         tcp_only,
         uses_proxy,
     })
-}
-
-fn split_server_host_port(address: &str) -> Option<(String, u16)> {
-    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        (host, tail.strip_prefix(':')?)
-    } else {
-        address.rsplit_once(':')?
-    };
-    let port: u16 = port.parse().ok()?;
-    if port == 0 || host.trim().is_empty() {
-        return None;
-    }
-    Some((host.trim().to_owned(), port))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

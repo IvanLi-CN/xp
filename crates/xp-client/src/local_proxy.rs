@@ -4,7 +4,7 @@ use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::metrics::Metrics;
 use crate::routing::{FlowContext, ResolvedTarget};
-use crate::sniff::{SniffReadOutcome, sniff_stream_prefix};
+use crate::sniff::{SniffReadOutcome, sniff_failure_key, sniff_stream_prefix};
 use crate::vlan::tcp_dial::VlanDirectDialer;
 use anyhow::{Context, Result, ensure};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -691,10 +691,10 @@ fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTa
     if !resolver.should_sniff(Some(peer.ip()), Some(*ip), *port) {
         return false;
     }
-    let key = resolver
+    let domain = resolver
         .domain_for(*ip)
-        .or_else(|| resolver.fake_domain(*ip))
-        .unwrap_or_else(|| ip.to_string());
+        .or_else(|| resolver.fake_domain(*ip));
+    let key = sniff_failure_key(domain.as_deref(), Some(*ip), &ip.to_string());
     !resolver.sniff_failure_skipped(&key)
 }
 
@@ -719,14 +719,13 @@ async fn sniff_and_relay(
     };
     let mapped_domain =
         dest_ip.and_then(|ip| resolver.domain_for(ip).or_else(|| resolver.fake_domain(ip)));
-    let key_fallback = dest_ip.map(|ip| ip.to_string()).unwrap_or_default();
     let SniffReadOutcome::Ready(prefix, sniffed) = sniff_stream_prefix(
         &mut stream,
         resolver,
         target.port(),
         dest_ip,
         mapped_domain.as_deref(),
-        &key_fallback,
+        "",
         prefix,
     )
     .await

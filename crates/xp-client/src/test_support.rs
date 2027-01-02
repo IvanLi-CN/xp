@@ -93,6 +93,29 @@ where
     }
 }
 
+pub(crate) async fn serve_dns_tcp_query<S>(stream: &mut S, ip: IpAddr) -> std::io::Result<()>
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin,
+{
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let qlen = usize::from(u16::from_be_bytes(len_buf));
+    let mut query = vec![0u8; qlen];
+    stream.read_exact(&mut query).await?;
+    let parsed = parse_query(&query).ok_or_else(|| std::io::Error::other("bad dns query"))?;
+    let addresses = if parsed.qtype == TYPE_A {
+        vec![ip]
+    } else {
+        Vec::new()
+    };
+    let response = build_response(&query, &parsed, &addresses, 60, UDP_LIMIT);
+    let rlen = (response.len() as u16).to_be_bytes();
+    stream.write_all(&rlen).await?;
+    stream.write_all(&response).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
 pub(crate) fn answer_ip(ip: &str) -> MockReply {
     MockReply::Addresses(vec![ip.parse().expect("ip")], 60)
 }
@@ -111,6 +134,15 @@ pub(crate) fn config_with(
     dns: DnsConfig,
     sniffer: SnifferConfig,
     rules: Vec<String>,
+) -> ClientConfig {
+    config_with_mode(dns, sniffer, rules, RoutingMode::Rule)
+}
+
+pub(crate) fn config_with_mode(
+    dns: DnsConfig,
+    sniffer: SnifferConfig,
+    rules: Vec<String>,
+    mode: RoutingMode,
 ) -> ClientConfig {
     ClientConfig {
         schema_version: 1,
@@ -137,7 +169,7 @@ pub(crate) fn config_with(
         vlan_mounts: BTreeMap::new(),
         ingress: None,
         routing: RoutingConfig {
-            mode: RoutingMode::Rule,
+            mode,
             rules,
             ..Default::default()
         },

@@ -627,6 +627,18 @@ fn static_name(index: usize) -> Option<&'static str> {
 
 pub(crate) type SniffedHost = (String, bool, Option<&'static str>);
 
+pub(crate) fn sniff_failure_key(
+    domain: Option<&str>,
+    dest_ip: Option<IpAddr>,
+    fallback_host: &str,
+) -> String {
+    domain
+        .map(str::to_owned)
+        .or_else(|| dest_ip.map(|ip| ip.to_string()))
+        .filter(|key| !key.is_empty())
+        .unwrap_or_else(|| fallback_host.to_owned())
+}
+
 pub(crate) enum SniffReadOutcome {
     Ready(Vec<u8>, Option<SniffedHost>),
     Closed,
@@ -662,11 +674,7 @@ pub(crate) async fn sniff_stream_prefix<S: SniffIo>(
     key_fallback: &str,
     mut prefix: Vec<u8>,
 ) -> SniffReadOutcome {
-    let key = domain
-        .map(str::to_owned)
-        .or_else(|| dest_ip.map(|ip| ip.to_string()))
-        .filter(|key| !key.is_empty())
-        .unwrap_or_else(|| key_fallback.to_owned());
+    let key = sniff_failure_key(domain, dest_ip, key_fallback);
     let mut buffer = [0u8; 4096];
     loop {
         let outcome = resolver.sniff_prefix(port, &prefix);
