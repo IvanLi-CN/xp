@@ -1,6 +1,6 @@
 use super::failure::{
-    local_state_migration_blocks_rollback, rollback_blocked_by_local_state_migration,
-    rollback_xp_after_runtime_failure,
+    local_state_migration_blocks_rollback, local_state_rollback_blocked_error,
+    rollback_blocked_by_local_state_migration, rollback_xp_after_runtime_failure,
 };
 use super::xray_readiness::restart_upgrade_xray;
 use super::*;
@@ -273,32 +273,33 @@ fn finish_runtime_failure(
     rollback_xp_on_failure: bool,
     restart_xp: bool,
 ) -> Result<(), ExitError> {
-    let outcome = if rollback_xp_on_failure && local_state_migration_blocks_rollback(data_dir) {
-        let blocked = rollback_blocked_by_local_state_migration(error);
-        if restart_xp && !start_xp_service(paths) {
+    let outcome =
+        if rollback_xp_on_failure && local_state_migration_blocks_rollback(data_dir, xp_backup) {
+            let blocked = rollback_blocked_by_local_state_migration(error);
+            if restart_xp && !start_xp_service(paths) {
+                Err(retain_original_error(
+                    blocked,
+                    Err(ExitError::new(
+                        8,
+                        "rollback_failed: unable to restart current XP",
+                    )),
+                ))
+            } else {
+                Err(blocked)
+            }
+        } else if rollback_xp_on_failure {
+            rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
+        } else if restart_xp && !start_xp_service(paths) {
             Err(retain_original_error(
-                blocked,
+                error,
                 Err(ExitError::new(
                     8,
                     "rollback_failed: unable to restart current XP",
                 )),
             ))
         } else {
-            Err(blocked)
-        }
-    } else if rollback_xp_on_failure {
-        rollback_xp_after_runtime_failure(paths, xp_backup, error, restart_xp)
-    } else if restart_xp && !start_xp_service(paths) {
-        Err(retain_original_error(
-            error,
-            Err(ExitError::new(
-                8,
-                "rollback_failed: unable to restart current XP",
-            )),
-        ))
-    } else {
-        Err(error)
-    };
+            Err(error)
+        };
     if restart_xp && expects_native_snapshot(paths) && !wait_for_xp_proxy_snapshot(paths) {
         return Err(retain_original_error(
             outcome.expect_err("runtime failure helper must return an error"),
@@ -730,10 +731,13 @@ pub(super) async fn rollback_complete_phase_binaries(
     backups: &[RuntimeBinaryBackup],
     data_dir: &Path,
 ) -> Result<(), ExitError> {
-    if local_state_migration_blocks_rollback(data_dir) {
-        return Err(unrestored_transaction_backup_error(
-            "xp rollback blocked after local state migration",
-        ));
+    if let Some(backup) = backups
+        .iter()
+        .find(|item| item.dest == paths.usr_local_bin_xp())
+        .and_then(|item| item.backup.as_deref())
+        && local_state_migration_blocks_rollback(data_dir, backup)
+    {
+        return Err(local_state_rollback_blocked_error("rollback blocked"));
     }
     let target = upgrade_runtime_target(paths).map_err(|error| {
         unrestored_transaction_backup_error(format!(

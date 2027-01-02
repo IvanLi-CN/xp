@@ -265,16 +265,9 @@ operators back to the host-side image / Compose flow.
 
 The History Repository removal (ADR 0062) is a one-way breaking upgrade. After the container is
 running the new image, preview and then delete the obsolete database inside the container while
-`xp` is running:
-
-```bash
-docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data
-docker exec <container> xp-ops xp cleanup-history-repository \
-  --data-dir /var/lib/xp/data --apply --yes
-```
-
-Cleanup requires the local-state migration to be complete and removes `history.sqlite3*` without a
-backup. Downgrade and mixed-version operation are unsupported.
+`xp` is running. Follow [History Repository cleanup](README.md#history-repository-cleanup-adr-0062)
+for the container preview/apply commands and prerequisites. Downgrade and mixed-version operation
+are unsupported.
 
 For the internal-auth v2 boundary, use the maintenance procedure above rather than this ordinary
 image replacement. It creates the one-shot marker with the target image and defines the only

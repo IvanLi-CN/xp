@@ -19,7 +19,6 @@
 - 已实现：响应为 additive：保留 `node`/`warnings`/`endpoints`/`per_endpoint_series`；
   新增 `total`/`classes`/`subjects`/`quality`/`reasons`，以及 `truncated*`、`partial*`、
   `deleted_subjects`、`subjects_*`。
-  可见性完全由 registry 查询期过滤。
 - 已实现：API 的类别/窗口/分辨率/质量/`Point.partial`/`partial_buckets`/subject 分页/
   `deleted_subjects` 与旧字段兼容；旧目标节点降级为 `unsupported` + `target_node_unsupported`。
 - 已实现：旧目标节点归一化为 `quality=unsupported` + `target_node_unsupported`；

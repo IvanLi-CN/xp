@@ -68,6 +68,10 @@ fn legacy_history_migration_skips_replica_and_migrates_mesh_telemetry() {
         Some(1)
     );
     assert!(storage_meta(directory.path(), MIGRATION_COMPLETED_KEY).is_some());
+    assert_eq!(
+        local_state_min_rollback_version(directory.path()).as_deref(),
+        Some(crate::version::VERSION)
+    );
 }
 
 #[test]
@@ -281,7 +285,21 @@ fn handles_for_one_directory_share_the_same_backend() {
     let directory = tempfile::tempdir().unwrap();
     let first = LocalStateStorage::open(directory.path());
     let second = LocalStateStorage::open(directory.path());
-    assert!(Arc::ptr_eq(&first.backend, &second.backend));
+    first.write(STATE_KEY, b"sqlite-state").unwrap();
+    {
+        let mut backend = first.lock_backend();
+        let Backend::Sqlite(connection) = &mut *backend else {
+            panic!("expected SQLite backend");
+        };
+        connection.execute_batch("PRAGMA query_only = ON;").unwrap();
+    }
+    first.write(STATE_KEY, b"json-state").unwrap();
+    assert_eq!(first.mode(), LocalStateMode::DegradedJson);
+    assert_eq!(second.mode(), LocalStateMode::DegradedJson);
+    assert_eq!(
+        second.read(STATE_KEY).unwrap(),
+        Some(b"json-state".to_vec())
+    );
 }
 
 #[test]

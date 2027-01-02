@@ -45,16 +45,19 @@ sudo xp-ops upgrade --version VERSION
 ### History Repository 移除（ADR 0062）
 
 该版本移除 History Repository，是单向破坏性升级：维护窗口内整集群升级，禁止混合版本与降级。
-升级后每个节点需在本地 `xp` API 运行时先预览再执行清理：
+升级后每个节点需在本地 `xp` API 运行时先预览再执行清理（`/etc/xp/xp.env` 缺失的 OpenRC
+主机显式传 `--data-dir /var/lib/xp/data`；非默认 `XP_BIND` 用 `--api-base-url`）：
 
 ```text
 sudo xp-ops xp cleanup-history-repository
 sudo xp-ops xp cleanup-history-repository --apply --yes
 ```
 
-非默认 `XP_BIND` 用 `--api-base-url` 指定本地 API 地址；Docker/Compose 在容器内执行
+Docker/Compose 在容器内执行
 `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
-（确认后追加 `--apply --yes`）。清理只在本地状态迁移完成后删除 `history.sqlite3*`，不保留备份。
+（确认后追加 `--apply --yes`）。预览与执行都要求本地状态迁移完成（或没有 `history.sqlite3*`
+文件）且没有活动迁移锁或暂存文件；
+清理删除 `history.sqlite3*`，不保留备份。
 
 ## 策略边界
 

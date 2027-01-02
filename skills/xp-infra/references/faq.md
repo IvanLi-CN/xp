@@ -218,8 +218,9 @@ Cloudflare Tunnel、`<node>-xp` CNAME 或 `<node>-ep` A/AAAA 记录。保留它�
 
 ### 退役节点后，历史仓库里的旧来源数据会挂掉吗？
 
-不会。已退役节点的保留修复段按原签名校验，live 投递只限当前 pinned 成员；
-不要为了追平历史而重建已退役节点或删除保留行（见 `docs/ops/README.md`）。
+History Repository 已按 ADR 0062 移除，不再有仓库来源、修复段或 live 投递。旧
+`history.sqlite3*` 在本地状态迁移完成后按 runbook 用 `xp-ops xp cleanup-history-repository`
+逐节点清理；不要手工删除正在迁移的 `local_state.sqlite3` 或 `history.sqlite3*`。
 
 ## Runtime 与升级
 

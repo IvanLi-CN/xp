@@ -195,12 +195,9 @@
   404; legacy repository Raft commands are ignored as no-ops; snapshots formerly stored in
   `history.sqlite3` live in `${XP_DATA_DIR}/local_state.sqlite3` and the legacy file is migrated
   once and ignored afterwards. Per-node cleanup is the local signed
-  `xp-ops xp cleanup-history-repository` command: preview by default, `--apply --yes` deletes
-  `history.sqlite3*` only after the local-state migration is complete, keeps no backup, and
-  containers without `xp.env` run
-  `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
-  (with `--apply --yes` for deletion). Cleanup calls the running local `xp` API; non-default
-  `XP_BIND` requires `--api-base-url`, and preview/apply both require migration completion.
+  `xp-ops xp cleanup-history-repository` command; see
+  [docs/ops/README.md](docs/ops/README.md#history-repository-cleanup-adr-0062) for preview/apply,
+  `--data-dir`, `--api-base-url`, and migration prerequisites.
 - Local history windows replace repository queries. Resource Monitoring keeps 24-hour local
   minute rollups in `${XP_DATA_DIR}/resource_metrics.sqlite3` (UI default 24 hours; XP UI never
   queries Prometheus). TCP connection history keeps 1m raw/5m rollups for 7 days and daily

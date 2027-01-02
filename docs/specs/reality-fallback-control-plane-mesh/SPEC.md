@@ -232,7 +232,8 @@
   继续同步持久化；持久化失败保留 dirty 状态，并由后续样本重试。
 - 启动时优先读取 `mesh/telemetry.json`；文件缺失时只读提取 3.32 SQLite
   `history_snapshots.mesh_telemetry` BLOB，验证 schema 后原子创建 JSON。迁移不删除或修改旧 BLOB，
-  无效 legacy 数据必须使启动失败而不是重置遥测；通用 history storage 不得清理该 JSON 文件。
+  无效 legacy 数据必须使启动失败而不是重置遥测；`xp-ops xp cleanup-history-repository` 与
+  本地状态迁移不得清理该 JSON 文件。
 - 每个 peer 保存 24 小时的 1 分钟 buckets；本机另外保存最近 200 个全局事件。
 - Direct Connectivity probe 每 60 秒，只对合格 Direct Mesh peer 运行；public fallback probe 独立，
   每 5 分钟一次。两者不得共用成功或可用性样本。

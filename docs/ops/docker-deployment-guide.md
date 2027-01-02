@@ -435,15 +435,8 @@ Endpoints 管理 UI/API 中显式修改。
 该前提下按旧值重建。
 
 History Repository 移除（ADR 0062）为单向破坏性升级。升级到该版本后，在容器运行新镜像且
-`xp` 本地 API 可达时先预览再删除旧库：
-
-```bash
-docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data
-docker exec <container> xp-ops xp cleanup-history-repository \
-  --data-dir /var/lib/xp/data --apply --yes
-```
-
-清理要求 `local_state.sqlite3` 迁移已完成，删除 `history.sqlite3*` 且不保留备份；
+`xp` 本地 API 可达时，按
+[History Repository cleanup](README.md#history-repository-cleanup-adr-0062) 在容器内预览并清理旧库；
 不支持降级或混合版本运行。
 
 ## 你不需要做的事情

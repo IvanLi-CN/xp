@@ -645,7 +645,7 @@ async fn upgrade_xp(
 
     if (!is_test_root(paths.root()) || test_enable_service_restart()) && !restart_xp_service(paths)
     {
-        if local_state_migration_blocks_rollback(data_dir) {
+        if local_state_migration_blocks_rollback(data_dir, backup) {
             return Err(local_state_migration_rollback_blocked_error());
         }
         match crate::internal_auth_epoch::is_v2_epoch(data_dir) {

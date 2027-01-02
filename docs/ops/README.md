@@ -1356,20 +1356,9 @@ Notes:
   5 gauges) are exported on
   `/api/metrics` with `store` in `{uptime, resource, tcp}`, and
   `GET /api/admin/history-buffers` reports per-node status plus unreachable nodes.
-- `history.sqlite3*` is obsolete after the one-way breaking upgrade. Per node, preview and then
-  apply the local signed cleanup command:
-  `sudo xp-ops xp cleanup-history-repository` and
-  `sudo xp-ops xp cleanup-history-repository --apply --yes`. For Docker/Compose nodes, run the
-  command inside the container because `/var/lib/xp/data` is a named volume and `xp-ops` is packaged
-  in the image:
-  `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`
-  (preview) and append `--apply --yes` to delete. Cleanup verifies the local-state migration completed and deletes
-  `history.sqlite3*` without a backup. Old repository APIs return 404 and old repository Raft
-  commands are ignored as no-ops.
-  Cleanup calls the running local `xp` API at `http://127.0.0.1:62416`; if `XP_BIND` uses another
-  address, pass `--api-base-url`. Both preview and apply require the local-state migration to be
-  complete and no migration lock or staging file to be active. On OpenRC hosts without
-  `/etc/xp/xp.env`, pass `--data-dir` explicitly.
+- `history.sqlite3*` is obsolete after the one-way breaking upgrade (ADR 0062). Old repository APIs
+  return 404 and old repository Raft commands are ignored as no-ops. Follow
+  [History Repository cleanup](#history-repository-cleanup-adr-0062) to preview and delete it.
 - The 1 GiB per-node budget is a soft target only; no hard quota and no automatic history deletion
   beyond each bounded local buffer's oldest-entry eviction is enforced. On `srv-101`, include XP
   data plus same-host Prometheus and set Prometheus
@@ -1537,13 +1526,35 @@ Useful flags:
 
 `xp-ops upgrade` replaces binaries and never copies `${XP_DATA_DIR}`. History Repository is
 removed as a one-way breaking major (ADR 0062): upgrade the whole cluster in a maintenance window,
-expect old repository APIs to answer 404, and then run the per-node local signed
-`xp-ops xp cleanup-history-repository --apply --yes` to delete `history.sqlite3*` after verifying
-the `local_state.sqlite3` migration. On Docker/Compose nodes run it inside the container:
-`docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data --apply --yes`.
-Downgrade and mixed-version operation are unsupported. Once `local_state.sqlite3` migration has
-completed, `xp-ops upgrade` blocks restoring a pre-ADR-0062 binary and preserves the transaction
-backup for manual recovery.
+expect old repository APIs to answer 404, and clean up `history.sqlite3*` per node as described in
+[History Repository cleanup](#history-repository-cleanup-adr-0062).
+
+### History Repository cleanup (ADR 0062)
+
+History Repository removal is a one-way breaking upgrade: downgrade and mixed-version operation
+are unsupported. Once `local_state.sqlite3` migration has completed, `xp-ops upgrade` blocks
+restoring a pre-ADR-0062 binary and preserves the transaction backup for manual recovery.
+
+After upgrading, preview and then delete the obsolete database per node:
+
+```text
+sudo xp-ops xp cleanup-history-repository
+sudo xp-ops xp cleanup-history-repository --apply --yes
+```
+
+The command calls the running local `xp` API at `http://127.0.0.1:62416`; use
+`--api-base-url` when `XP_BIND` uses another address. Both preview and apply require the
+local-state migration to be complete (or no `history.sqlite3*` files) and no migration lock or
+staging file to be active. Cleanup deletes `history.sqlite3*` without a backup. On OpenRC hosts
+without `/etc/xp/xp.env`, pass `--data-dir /var/lib/xp/data` explicitly.
+
+For Docker/Compose nodes, run inside the container because `/var/lib/xp/data` is a named volume
+and `xp-ops` is packaged in the image:
+
+```text
+docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data
+docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data --apply --yes
+```
 
 UI notes:
 
@@ -1827,11 +1838,9 @@ Ideal post-release path:
    - `GET /api/admin/config` returns healthy `vless_https_canary_status`
    - `curl -Ik https://<access_host[:vless_port]>/generate_204` succeeds from outside the node path you actually use
    - Mihomo provider render uses `https://<access_host[:managed_vless_port]>/generate_204`
-5. When upgrading across the History Repository removal (ADR 0062), preview and apply cleanup
-   inside the running container:
-   `docker exec <container> xp-ops xp cleanup-history-repository --data-dir /var/lib/xp/data`,
-   then append `--apply --yes` to delete `history.sqlite3*` without a backup. Downgrade and
-   mixed-version operation are unsupported.
+5. When upgrading across the History Repository removal (ADR 0062), follow
+   [History Repository cleanup](#history-repository-cleanup-adr-0062) inside the running
+   container. Downgrade and mixed-version operation are unsupported.
 6. To change a managed-default port or remove an endpoint, use the Admin UI/API. Editing or removing
    bootstrap env alone has no effect on an existing endpoint. Retaining the env after an API
    deletion recreates the missing endpoint on next reconcile when no same-kind endpoint remains
@@ -2128,7 +2137,8 @@ mix versions. The safe recovery path for a failed upgrade is:
 1. Stop `xp`.
 2. Restore the `XP_DATA_DIR` backup you took before the upgrade.
 3. Keep the target binary; per-node downgrade and mixed-version operation are unsupported.
-4. Start `xp` again and verify `local_state.sqlite3` migration completed before cleanup.
+4. Start `xp` again, verify `local_state.sqlite3` migration completed, and follow
+   [History Repository cleanup](#history-repository-cleanup-adr-0062) for per-node cleanup.
 
 If you must restore a pre-ADR-0062 cluster backup, restore every node and its data backup
 together as a whole-cluster restore; never mix the old binary with a migrated node.

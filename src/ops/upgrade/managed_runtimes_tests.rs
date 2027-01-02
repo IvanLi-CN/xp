@@ -1,5 +1,6 @@
 use super::*;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use xp_proxy_core::control::{
     CONTROL_PROTOCOL_VERSION, ControlRequest, ControlResponse, GenerationState, encode_frame,
 };
@@ -45,6 +46,11 @@ fn rollback_snapshot_error_reports_the_last_status() {
     );
 }
 
+fn versioned_backup(path: &Path, version: &str) {
+    fs::write(path, format!("#!/bin/sh\nprintf '%s\\n' 'xp {version}'\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 #[test]
 fn runtime_failure_blocks_xp_rollback_after_local_state_migration() {
     let tmp = tempfile::tempdir().unwrap();
@@ -54,7 +60,8 @@ fn runtime_failure_blocks_xp_rollback_after_local_state_migration() {
     let backup = paths.usr_local_bin_xp().with_extension("bak.123");
     let dest = paths.usr_local_bin_xp();
     fs::create_dir_all(dest.parent().unwrap()).unwrap();
-    fs::write(&backup, b"previous binary").unwrap();
+    versioned_backup(&backup, "0.1.0");
+    let expected_backup = fs::read(&backup).unwrap();
     fs::write(&dest, b"new binary").unwrap();
 
     let error = finish_runtime_failure(
@@ -68,7 +75,34 @@ fn runtime_failure_blocks_xp_rollback_after_local_state_migration() {
     .unwrap_err();
     assert!(error.message.contains("rollback blocked"));
     assert_eq!(fs::read(&dest).unwrap(), b"new binary");
-    assert_eq!(fs::read(&backup).unwrap(), b"previous binary");
+    assert_eq!(fs::read(&backup).unwrap(), expected_backup);
+}
+
+#[test]
+fn runtime_failure_rolls_back_for_compatible_adr_0062_backup() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = Paths::new(tmp.path().to_path_buf());
+    let data_dir = tmp.path().join("data");
+    drop(crate::local_state::LocalStateStorage::open(&data_dir));
+    let backup = paths.usr_local_bin_xp().with_extension("bak.123");
+    let dest = paths.usr_local_bin_xp();
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    versioned_backup(&backup, crate::version::VERSION);
+    fs::write(&dest, b"new binary").unwrap();
+
+    let error = finish_runtime_failure(
+        &paths,
+        &backup,
+        ExitError::new(7, "service_error: runtime activation failed"),
+        &data_dir,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert!(error.message.contains("rolled back xp"));
+    assert!(!error.message.contains("rollback blocked"));
+    assert!(dest.exists());
+    assert!(!backup.exists());
 }
 
 #[test]

@@ -18,6 +18,9 @@ use tracing::warn;
 
 mod migration_lock;
 use migration_lock::MigrationLock;
+mod rollback_version;
+pub(crate) use rollback_version::local_state_min_rollback_version;
+use rollback_version::{read_meta_i64, write_meta_i64, write_min_rollback_version};
 
 pub(crate) const STATE_KEY: &str = "persistent_state";
 pub(crate) const USAGE_KEY: &str = "traffic_usage";
@@ -703,6 +706,7 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
             MIGRATION_COMPLETED_KEY,
             unix_seconds(SystemTime::now()),
         )?;
+        write_min_rollback_version(&transaction)?;
         transaction.commit().map_err(sqlite_error)?;
         drop(staging);
         fs::rename(&staging_path, db_path).map_err(io_error)?;
@@ -746,6 +750,7 @@ fn migrate_json_snapshots(data_dir: &Path, db_path: &Path) -> Result<()> {
             MIGRATION_COMPLETED_KEY,
             unix_seconds(SystemTime::now()),
         )?;
+        write_min_rollback_version(&transaction)?;
         transaction.commit().map_err(sqlite_error)?;
         drop(connection);
         fs::rename(&staging_path, db_path).map_err(io_error)?;
@@ -771,34 +776,16 @@ fn ensure_schema(connection: &mut Connection) -> Result<()> {
                 key TEXT PRIMARY KEY NOT NULL,
                 value INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS local_storage_meta_text (
+                key TEXT PRIMARY KEY NOT NULL,
+                value TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS node_history_deletion_guard (
                 singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
                 version INTEGER NOT NULL, digest BLOB NOT NULL
             );
             ",
         )
-        .map_err(sqlite_error)
-}
-
-fn read_meta_i64(connection: &Connection, key: &str) -> Result<Option<i64>> {
-    connection
-        .query_row(
-            "SELECT value FROM local_storage_meta WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sqlite_error)
-}
-
-fn write_meta_i64(connection: &Connection, key: &str, value: i64) -> Result<()> {
-    connection
-        .execute(
-            "INSERT INTO local_storage_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )
-        .map(|_| ())
         .map_err(sqlite_error)
 }
 

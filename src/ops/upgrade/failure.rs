@@ -4,39 +4,129 @@ use crate::ops::runtime_activation::restart_xp_service;
 use crate::ops::upgrade_artifacts::{
     cleanup_managed_artifacts_for, ensure_upgrade_space_for, has_managed_backup_for,
 };
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Display;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const UNRESTORED_TRANSACTION_BACKUP_PREFIX: &str =
     "rollback_failed: transaction_backup_unrestored:";
+pub(super) const LOCAL_STATE_ROLLBACK_BLOCKED: &str = "local_state_rollback_blocked";
 const ROLLBACK_FAILURE_EXIT_CODE: i32 = 8;
 const COMMITTED_CLEANUP_PREFIX: &str = "cleanup_incomplete: committed_upgrade:";
 
-pub(super) fn local_state_migration_blocks_rollback(data_dir: &Path) -> bool {
-    crate::local_state::local_state_migration_completed(data_dir)
+pub(super) fn local_state_migration_blocks_rollback(data_dir: &Path, backup: &Path) -> bool {
+    if !crate::local_state::local_state_migration_completed(data_dir) {
+        return false;
+    }
+    let Some(minimum) = crate::local_state::local_state_min_rollback_version(data_dir) else {
+        return true;
+    };
+    let Some(backup_version) = backup_binary_version(backup) else {
+        return true;
+    };
+    !version_at_least(&backup_version, &minimum)
 }
 
 pub(super) fn rollback_blocked_by_local_state_migration(original: ExitError) -> ExitError {
-    ExitError::new(
-        original.code,
-        format!(
-            "{}; rollback blocked after local state migration",
-            original.message
-        ),
-    )
+    unrestored_transaction_backup_error(format!(
+        "{LOCAL_STATE_ROLLBACK_BLOCKED}: {}; rollback blocked after local state migration",
+        original.message
+    ))
+}
+
+pub(super) fn local_state_rollback_blocked_error(detail: &str) -> ExitError {
+    unrestored_transaction_backup_error(format!("{LOCAL_STATE_ROLLBACK_BLOCKED}: {detail}"))
 }
 
 pub(super) fn local_state_migration_rollback_blocked_error() -> ExitError {
-    ExitError::new(
-        7,
-        concat!(
-            "service_error: restart failed after local state migration; ",
-            "rollback is blocked"
-        ),
-    )
+    unrestored_transaction_backup_error(concat!(
+        "local_state_rollback_blocked: service_error: restart failed after local state ",
+        "migration; rollback is blocked"
+    ))
+}
+
+fn backup_binary_version(backup: &Path) -> Option<String> {
+    let output = Command::new(backup).arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = std::str::from_utf8(&output.stdout).ok()?;
+    let raw = text.trim().strip_prefix("xp ").unwrap_or(text.trim());
+    parse_version(raw)?;
+    Some(raw.to_string())
+}
+
+fn version_at_least(candidate: &str, minimum: &str) -> bool {
+    let (Some(candidate), Some(minimum)) = (parse_version(candidate), parse_version(minimum))
+    else {
+        return false;
+    };
+    compare_versions(&candidate, &minimum) != Ordering::Less
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ParsedVersion {
+    core: (u64, u64, u64),
+    prerelease: Option<Vec<String>>,
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let raw = raw.trim();
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    let raw = raw.split('+').next()?;
+    let (core, prerelease) = match raw.split_once('-') {
+        Some((core, prerelease)) => (core, Some(prerelease)),
+        None => (raw, None),
+    };
+    let parts = core
+        .split('.')
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let [major, minor, patch] = parts.as_slice() else {
+        return None;
+    };
+    let prerelease = match prerelease {
+        Some("") => return None,
+        Some(value) => Some(value.split('.').map(str::to_string).collect()),
+        None => None,
+    };
+    Some(ParsedVersion {
+        core: (*major, *minor, *patch),
+        prerelease,
+    })
+}
+
+fn compare_versions(left: &ParsedVersion, right: &ParsedVersion) -> Ordering {
+    match left.core.cmp(&right.core) {
+        Ordering::Equal => {}
+        ordering => return ordering,
+    }
+    match (&left.prerelease, &right.prerelease) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(left), Some(right)) => compare_prerelease(left, right),
+    }
+}
+
+fn compare_prerelease(left: &[String], right: &[String]) -> Ordering {
+    for (left, right) in left.iter().zip(right) {
+        let ordering = match (left.parse::<u64>(), right.parse::<u64>()) {
+            (Ok(left), Ok(right)) => left.cmp(&right),
+            (Ok(_), Err(_)) => Ordering::Less,
+            (Err(_), Ok(_)) => Ordering::Greater,
+            (Err(_), Err(_)) => left.cmp(right),
+        };
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+    }
+    left.len().cmp(&right.len())
 }
 
 pub(super) fn committed_cleanup_error(detail: impl Display) -> ExitError {
@@ -83,6 +173,9 @@ pub(super) fn rollback_xp_ops_after_resumed_failure(
     backup: &Path,
     original_err: ExitError,
 ) -> Result<(), ExitError> {
+    if original_err.message.contains(LOCAL_STATE_ROLLBACK_BLOCKED) {
+        return Err(original_err);
+    }
     let failed = dest.with_extension(format!("failed.{}", super::now_unix_secs()));
     if dest.exists() {
         fs::rename(dest, &failed).map_err(|error| {
@@ -478,5 +571,51 @@ mod tests {
         assert_eq!(error.code, ROLLBACK_FAILURE_EXIT_CODE);
         assert!(error.message.contains("manual recovery is required"));
         assert!(backup.exists());
+    }
+
+    #[test]
+    fn rollback_version_comparison_handles_prerelease_and_build_metadata() {
+        assert!(version_at_least("3.58.0", "3.58.0"));
+        assert!(version_at_least("3.59.0", "3.58.0-rc.4"));
+        assert!(version_at_least("3.58.0+build", "3.58.0"));
+        assert!(!version_at_least("3.58.0-rc.3", "3.58.0-rc.4"));
+        assert!(!version_at_least("3.57.9", "3.58.0"));
+        assert!(!version_at_least("invalid", "3.58.0"));
+    }
+
+    #[test]
+    fn blocked_local_state_rollback_preserves_transaction_backup() {
+        let tmp = tempdir().unwrap();
+        let paths = Paths::new(tmp.path().to_path_buf());
+        let bin_dir = paths.usr_local_bin_xp().parent().unwrap().to_path_buf();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let backup = bin_dir.join("xp.bak.transaction");
+        fs::write(&backup, b"xp-old").unwrap();
+
+        let blocked = cleanup_after_upgrade_failure(
+            &paths,
+            &[],
+            local_state_migration_rollback_blocked_error(),
+        );
+        assert_eq!(blocked.code, ROLLBACK_FAILURE_EXIT_CODE);
+        assert!(blocked.message.contains(LOCAL_STATE_ROLLBACK_BLOCKED));
+        assert!(backup.exists());
+    }
+
+    #[test]
+    fn blocked_rollback_keeps_upgraded_xp_ops_and_backup() {
+        let tmp = tempdir().unwrap();
+        let destination = tmp.path().join("xp-ops");
+        let backup = tmp.path().join("xp-ops.bak.test");
+        fs::write(&destination, b"new-ops").unwrap();
+        fs::write(&backup, b"old-ops").unwrap();
+        let original = unrestored_transaction_backup_error(format!(
+            "{LOCAL_STATE_ROLLBACK_BLOCKED}: xp rollback blocked"
+        ));
+        let error =
+            rollback_xp_ops_after_resumed_failure(&destination, &backup, original).unwrap_err();
+        assert!(error.message.contains(LOCAL_STATE_ROLLBACK_BLOCKED));
+        assert_eq!(fs::read(&destination).unwrap(), b"new-ops");
+        assert_eq!(fs::read(&backup).unwrap(), b"old-ops");
     }
 }
