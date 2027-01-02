@@ -107,7 +107,7 @@ Raft 也不应承载高频 Observation。
   `unreachable_node_ids`，不得用本节点局部结果代替集群状态。
 - 查询必须返回 complete、partial 或 local_only，以及 coverage、watermark、gap、skew、
   freshness；`history` 的 watermark 与 freshness 仅取本地 24 小时计划观测（忽略 ad-hoc 与
-  gap），遵循 `observer_id` 过滤。
+  gap），遵循 `observer_id` 过滤且仅接受本节点 ID。
 
 ### API and Web
 
@@ -153,9 +153,9 @@ Raft 也不应承载高频 Observation。
 - 私网初始解析或重定向地址在请求前被拒绝。
 - VER-MONITOR-QUALITY covers: REQ-MONITOR-PERSISTENCE, REQ-MONITOR-ROLLUP: status/list 在
   observer 不可达时返回 partial=true 与 unreachable_node_ids；仅最新 Slot 不完整时将 quality
-  降为 partial（不设置 partial=true，unreachable_node_ids 为空）；history 仅在 truncated、
-  缺少 expected 快照或存在 gaps 时返回 quality=partial，不包含 unreachable_node_ids，不触发
-  observer fan-out。
+  降为 partial（不设置 partial=true，unreachable_node_ids 为空）；history 在 truncated、
+  缺少 expected 快照、存在 gaps 或活跃 monitor 的计划覆盖不足（包括缓冲淘汰）时返回
+  quality=partial，不包含 unreachable_node_ids，不触发 observer fan-out。
 - 计划统计不包含 Ad Hoc Observation；过期状态显示 unknown 而非 down。
 - 预算超过 300 Slot/分钟时，Leader 拒绝配置变更。
 - VER-MONITOR-WORKSPACE covers: REQ-MONITOR-WORKSPACE, REQ-MONITOR-API: Web 可完成 CRUD、暂停、

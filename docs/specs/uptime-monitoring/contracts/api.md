@@ -81,9 +81,10 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
   固定为 0。`icmp_supported` 只在本机已自检时出现；
   远端未知时省略，客户端必须显示 `unknown` 而非 `unsupported`。
 - `GET /api/admin/monitors/:id/history`：返回本地观测聚合后的历史窗口与 `quality`，不触发
-  observer fan-out。`quality` 初始为 `local_only`，仅在 `truncated`、缺少 expected 快照或
-  存在 `gaps` 时降为 `partial`，不因 `from` 早于 24 小时降级。支持
-  `from`、`to`、`resolution`、`observer_id`、`limit`；resolution 为
+  observer fan-out。`quality` 初始为 `local_only`，在 `truncated`、缺少 expected 快照、
+  存在 `gaps` 或活跃 monitor 的本地计划覆盖不足（包括缓冲淘汰最旧观测）时降为 `partial`，
+  不因 `from` 早于 24 小时降级。支持 `from`、`to`、`resolution`、`limit`；
+  `observer_id` 仅接受本节点 ID，其他值返回 `invalid_request`；resolution 为
   `auto`、`1m`、`5m` 或 `1h`，limit 被限制为 1 至 1,500。
 - `POST /api/admin/monitor-draft-tests`：接受 target 与 observer_policy，返回
   `202` 的 Draft Cluster Test。请求可带 `Idempotency-Key`；同一管理员、同一表单

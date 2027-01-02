@@ -208,21 +208,15 @@ class WorkflowIntegrationTests(unittest.TestCase):
             "reason",
         ):
             self.assertIn(f"      {input_name}:", workflow)
-        self.assertNotIn("resource_evidence_run_id", workflow)
         self.assertIn("actions: read", workflow)
         self.assertIn("GITHUB_ACTOR", workflow)
         self.assertIn("GITHUB_TRIGGERING_ACTOR", workflow)
-        self.assertNotIn("release_resource_evidence.py", workflow)
         self.assertIn("release_readiness.py", workflow)
-        self.assertNotIn("resource-evidence.json", workflow)
-        self.assertNotIn("resource-workload.log", workflow)
         for forbidden in (
-            "resource_evidence_ref",
             "39CE251C234BA4C727C5BEA061F8690632D072E2",
             "trusted_fingerprint",
             "git verify-commit",
             "commit.verification.verified",
-            "resource-evidence-commit.txt",
             ".gpg",
         ):
             self.assertNotIn(forbidden, workflow)

@@ -2,13 +2,13 @@ use std::sync::Arc;
 
 use rusqlite::params;
 
+use crate::history_buffer::UPTIME_RETENTION_SECONDS;
 use crate::sqlite_maintenance::{
     DRAIN_VACUUM_PAGES, INCREMENTAL_VACUUM_PAGES, maintain_local_sqlite,
 };
 
 use super::UptimeHandle;
 
-pub(super) const LOCAL_UPTIME_RETENTION_SECONDS: u64 = 24 * 60 * 60;
 pub(super) const PRUNE_BATCH_LIMIT: usize = 1_000;
 pub(super) const MAINTENANCE_INITIAL_DELAY_SECS: u64 = 5;
 pub(super) const MAINTENANCE_DRAIN_INTERVAL_SECS: u64 = 5;
@@ -30,7 +30,7 @@ impl UptimeHandle {
         batch_limit: usize,
         draining: bool,
     ) -> Result<bool, rusqlite::Error> {
-        let cutoff = i64::try_from(now_unix_seconds.saturating_sub(LOCAL_UPTIME_RETENTION_SECONDS))
+        let cutoff = i64::try_from(now_unix_seconds.saturating_sub(UPTIME_RETENTION_SECONDS))
             .unwrap_or(i64::MAX);
         let cap = batch_limit.max(1);
         let limit = i64::try_from(cap).unwrap_or(i64::MAX);
@@ -149,7 +149,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
-        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 60;
+        let old = now - UPTIME_RETENTION_SECONDS - 60;
         let recent = now - 60;
 
         handle
@@ -313,7 +313,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
-        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
+        let old = now - UPTIME_RETENTION_SECONDS - 600;
         let padding = "x".repeat(2048);
         for i in 0..200 {
             let id = format!("big-{i:03}");
@@ -372,7 +372,7 @@ mod tests {
 
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
-        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
+        let old = now - UPTIME_RETENTION_SECONDS - 600;
         for i in 0..3 {
             let id = format!("obs-{i}");
             handle
@@ -469,7 +469,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let handle = UptimeHandle::load(dir.path()).unwrap();
         let now = 200_000_u64;
-        let old = now - LOCAL_UPTIME_RETENTION_SECONDS - 600;
+        let old = now - UPTIME_RETENTION_SECONDS - 600;
         for i in 0..3 {
             let id = format!("row-{i}");
             handle

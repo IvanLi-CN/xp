@@ -128,8 +128,8 @@ scope，而 Prometheus 需要的是一份可授权、可撤销、可发现目标
 - 未配置凭据哈希：两个端点 404，目标目录不出现该节点。
 - 凭据错误或缺失：401；与未配置区分，便于定位配置漂移。
 - 校验缓存繁忙：503 `metrics_auth_busy`，采集器本轮抓取失败，不影响 XP 其他功能。
-- 快照尚未产生（节点刚启动）：发布 `xp_metrics_info`、`xp_metrics_capture_suspended` 与
-  本地历史缓冲指标，不发布资源 measurement 零值序列。
+- 快照尚未产生（节点刚启动）：发布 `xp_metrics_info`、`xp_metrics_capture_suspended`、
+  `xp_public_*` 与本地历史缓冲指标，不发布资源 measurement 零值序列。
 - 两个节点注册了同一 `api_base_url`：该地址的整批目标被丢弃，并在节点日志记录原因。
 - 节点能力串未上报（滚动升级中）：该节点不进目标目录，不产生 `up=0` 噪音。
 - `resource_domain` 为 `cgroup` 的容器节点：族名与语义相同，measurement 覆盖不同，不可读的

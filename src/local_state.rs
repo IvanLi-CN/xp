@@ -18,6 +18,7 @@ use tracing::warn;
 
 mod migration_lock;
 use migration_lock::MigrationLock;
+mod legacy_guard;
 mod rollback_version;
 pub(crate) use rollback_version::local_state_min_rollback_version;
 use rollback_version::{read_meta_i64, write_meta_i64, write_min_rollback_version};
@@ -657,6 +658,7 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
             "legacy history SQLite is missing history_snapshots".into(),
         ));
     }
+    let legacy_guard = legacy_guard::read_legacy_node_history_guard(&legacy)?;
     let mut statement = legacy
         .prepare("SELECT key, payload FROM history_snapshots ORDER BY key")
         .map_err(sqlite_error)?;
@@ -679,6 +681,15 @@ fn migrate_legacy_history_db(data_dir: &Path, db_path: &Path) -> Result<()> {
             .map_err(sqlite_error)?;
         ensure_schema(&mut staging)?;
         let transaction = staging.transaction().map_err(sqlite_error)?;
+        if let Some((version, digest)) = &legacy_guard {
+            transaction
+                .execute(
+                    "INSERT INTO node_history_deletion_guard(singleton, version, digest) \
+                     VALUES (1, ?1, ?2)",
+                    params![version, digest],
+                )
+                .map_err(sqlite_error)?;
+        }
         for (key, payload) in &rows {
             if key == REPOSITORY_REPLICA_KEY {
                 continue;
@@ -860,10 +871,6 @@ fn switch_to_json(backend: &mut Backend, data_dir: &Path) -> bool {
     let Backend::Sqlite(connection) = backend else {
         return false;
     };
-    if let Err(error) = clear_json_fallback_marker(data_dir) {
-        warn!(error = %error, "cannot clear stale JSON state fallback marker");
-        return false;
-    }
     for source in SOURCES {
         match read_sqlite(connection, source.key) {
             Ok(Some(payload)) => {
@@ -920,14 +927,6 @@ fn write_json(path: PathBuf, payload: &[u8]) -> Result<()> {
 
 fn mark_json_fallback(data_dir: &Path) -> Result<()> {
     write_atomic_file(&json_fallback_path(data_dir), b"json-fallback\n")
-}
-
-fn clear_json_fallback_marker(data_dir: &Path) -> Result<()> {
-    match fs::remove_file(json_fallback_path(data_dir)) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(io_error(error)),
-    }
 }
 
 fn clear_legacy_json_fallback_marker(data_dir: &Path) {

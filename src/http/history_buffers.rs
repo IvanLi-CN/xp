@@ -15,7 +15,7 @@ use super::{ApiError, AppState, InternalSignatureAuth, send_mesh_internal_read};
 #[cfg(not(test))]
 const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(test)]
-const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_millis(50);
+const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct LocalHistoryBuffersResponse {

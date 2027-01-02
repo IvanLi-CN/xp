@@ -27,20 +27,24 @@ async fn history_buffers_admin_bounds_remote_fanout_budget() {
             });
         }
     });
-    let remote_id = xp_test_fixtures::identifier_ulid_a().to_owned();
-    let node = node_with_api_base(
-        xp_test_fixtures::identifier_ulid_a(),
-        xp_test_fixtures::label_empty(),
-        &format!("https://{addr}"),
-    );
+    let remote_ids: Vec<String> = (0..17)
+        .map(|index| format!("01K000000000000000000000{index:02}"))
+        .collect();
     {
         let mut store = store.lock().await;
-        DesiredStateCommand::UpsertNode {
-            node,
-            join_session: None,
+        for remote_id in &remote_ids {
+            let node = node_with_api_base(
+                remote_id,
+                xp_test_fixtures::label_empty(),
+                &format!("https://{addr}"),
+            );
+            DesiredStateCommand::UpsertNode {
+                node,
+                join_session: None,
+            }
+            .apply(store.state_mut())
+            .unwrap();
         }
-        .apply(store.state_mut())
-        .unwrap();
     }
 
     let started = Instant::now();
@@ -51,8 +55,8 @@ async fn history_buffers_admin_bounds_remote_fanout_budget() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = body_json(response).await;
     assert_eq!(body["partial"], true);
-    assert_eq!(body["unreachable_node_ids"], json!([remote_id]));
-    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(body["unreachable_node_ids"], json!(remote_ids));
+    assert!(started.elapsed() < Duration::from_millis(250));
     accept_task.abort();
 }
 

@@ -62,6 +62,8 @@ struct UptimeRuntime {
     buffer_entries: u64,
     buffer_bytes: u64,
     buffer_stats: history_buffer::BufferDropStats,
+    max_entries: u64,
+    max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,6 +181,8 @@ impl UptimeHandle {
             buffer_entries,
             buffer_bytes,
             buffer_stats,
+            max_entries: UPTIME_MAX_ENTRIES,
+            max_bytes: UPTIME_MAX_BYTES,
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(runtime)),
@@ -481,8 +485,8 @@ impl UptimeRuntime {
             UPTIME_STORE,
             self.buffer_entries,
             self.buffer_bytes,
-            UPTIME_MAX_ENTRIES,
-            UPTIME_MAX_BYTES,
+            self.max_entries,
+            self.max_bytes,
             UPTIME_RETENTION_SECONDS,
             self.buffer_stats,
         ))
@@ -502,7 +506,9 @@ fn buffer_usage(connection: &Connection) -> Result<(u64, u64), rusqlite::Error> 
 }
 
 fn enforce_buffer_cap(runtime: &mut UptimeRuntime) -> Result<(), rusqlite::Error> {
-    enforce_buffer_cap_with_limits(runtime, UPTIME_MAX_ENTRIES, UPTIME_MAX_BYTES)
+    let max_entries = runtime.max_entries;
+    let max_bytes = runtime.max_bytes;
+    enforce_buffer_cap_with_limits(runtime, max_entries, max_bytes)
 }
 
 fn enforce_buffer_cap_with_limits(

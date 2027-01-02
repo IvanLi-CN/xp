@@ -128,8 +128,9 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 
 - `GET /api/metrics`：当前 Resource Sample、`xp_public_*` 状态卡片与固定本地缓冲指标的
   Prometheus text 0.0.4；资源 measurement 不可读时整条省略，由对应
-  `xp_metrics_capability`/`xp_runtime_capability` 记为 0，不发布零值；尚无快照时只发布
-  `xp_metrics_info` 与 `xp_metrics_capture_suspended`，不合成任何 capability 行。
+  `xp_metrics_capability`/`xp_runtime_capability` 记为 0，不发布零值；尚无快照时省略资源
+  capability/measurement 行，但仍发布 `xp_metrics_info`、`xp_metrics_capture_suspended`、
+  `xp_public_*` 与可读 store 的本地缓冲指标。
   本地缓冲指标为 2 个 counter（`xp_history_buffer_dropped_oldest_total`、
   `xp_history_buffer_dropped_oldest_bytes_total`）与 5 个 gauge，`store` 取
   `uptime`/`resource`/`tcp`；不可读的 store 序列从本次抓取省略。

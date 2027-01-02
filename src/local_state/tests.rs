@@ -94,6 +94,77 @@ fn legacy_history_migration_is_idempotent_and_reopen_preserves_writes() {
 }
 
 #[test]
+fn legacy_history_migration_preserves_node_history_deletion_guard() {
+    let directory = tempfile::tempdir().unwrap();
+    let legacy_path = directory.path().join(LEGACY_SQLITE_FILE);
+    write_legacy_db(&legacy_path, &[(STATE_KEY, b"legacy-state")]);
+    let digest = [7u8; 32];
+    {
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE node_history_deletion_guard (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    version INTEGER NOT NULL,
+                    digest BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO node_history_deletion_guard (singleton, version, digest)
+                 VALUES (1, 3, ?1)",
+                params![digest.as_slice()],
+            )
+            .unwrap();
+    }
+
+    let storage = LocalStateStorage::open(directory.path());
+    assert_eq!(storage.mode(), LocalStateMode::Sqlite);
+    let connection = Connection::open(directory.path().join(SQLITE_FILE)).unwrap();
+    let (version, stored): (i64, Vec<u8>) = connection
+        .query_row(
+            "SELECT version, digest FROM node_history_deletion_guard WHERE singleton = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(version, 3);
+    assert_eq!(stored, digest);
+}
+
+#[test]
+fn legacy_history_migration_rejects_malformed_node_history_deletion_guard() {
+    let directory = tempfile::tempdir().unwrap();
+    let legacy_path = directory.path().join(LEGACY_SQLITE_FILE);
+    write_legacy_db(&legacy_path, &[(STATE_KEY, b"legacy-state")]);
+    {
+        let connection = Connection::open(&legacy_path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE node_history_deletion_guard (
+                    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+                    version INTEGER NOT NULL,
+                    digest BLOB NOT NULL
+                );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO node_history_deletion_guard (singleton, version, digest)
+                 VALUES (1, 3, ?1)",
+                params![vec![7u8; 16]],
+            )
+            .unwrap();
+    }
+
+    let storage = LocalStateStorage::open(directory.path());
+    assert_eq!(storage.mode(), LocalStateMode::Unavailable);
+    assert!(!directory.path().join(SQLITE_FILE).exists());
+    assert!(legacy_path.exists());
+}
+
+#[test]
 fn legacy_history_migration_failure_is_fail_closed() {
     let directory = tempfile::tempdir().unwrap();
     let legacy_path = directory.path().join(LEGACY_SQLITE_FILE);
@@ -308,11 +379,7 @@ fn marker_write_failure_keeps_sqlite_and_returns_error() {
     let storage = LocalStateStorage::open(directory.path());
     storage.write(STATE_KEY, b"sqlite-state").unwrap();
     let marker = json_fallback_path(directory.path());
-    let temporary_marker = marker.with_file_name(format!(
-        "{}.tmp",
-        marker.file_name().unwrap().to_string_lossy()
-    ));
-    fs::create_dir(&temporary_marker).unwrap();
+    fs::create_dir(&marker).unwrap();
     {
         let mut backend = storage.lock_backend();
         let Backend::Sqlite(connection) = &mut *backend else {
@@ -322,5 +389,5 @@ fn marker_write_failure_keeps_sqlite_and_returns_error() {
     }
     assert!(storage.write(STATE_KEY, b"json-state").is_err());
     assert_eq!(storage.mode(), LocalStateMode::Sqlite);
-    assert!(!marker.exists());
+    assert!(marker.is_dir());
 }

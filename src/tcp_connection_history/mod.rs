@@ -21,9 +21,7 @@ use crate::{
     },
 };
 
-#[cfg(test)]
-use buffer::enforce_buffer_cap_with_limits;
-use buffer::{enforce_buffer_cap, tcp_buffer_bytes};
+use buffer::{enforce_buffer_cap_with_limits, tcp_buffer_bytes};
 
 mod buffer;
 mod collector;
@@ -168,6 +166,8 @@ pub struct TcpConnectionHistoryStore {
     buffer_entries: u64,
     buffer_bytes: u64,
     buffer_stats: BufferDropStats,
+    max_entries: u64,
+    max_bytes: u64,
 }
 
 impl TcpConnectionHistoryStore {
@@ -253,6 +253,8 @@ impl TcpConnectionHistoryStore {
             buffer_entries,
             buffer_bytes,
             buffer_stats,
+            max_entries: TCP_MAX_ENTRIES,
+            max_bytes: TCP_MAX_BYTES,
         };
         store.publish_buffer_cache();
         Ok(store)
@@ -326,9 +328,13 @@ impl TcpConnectionHistoryStore {
         )? as u64);
         tx.commit()?;
         self.buffer_entries = update_entry_count(self.buffer_entries, inserted, removed);
-        enforce_buffer_cap(
+        let max_entries = self.max_entries;
+        let max_bytes = self.max_bytes;
+        enforce_buffer_cap_with_limits(
             &mut self.conn,
             &self.data_dir,
+            max_entries,
+            max_bytes,
             &mut self.buffer_entries,
             &mut self.buffer_stats,
         )?;
@@ -631,9 +637,13 @@ impl TcpConnectionHistoryStore {
     }
 
     fn finish_rollup_refresh(&mut self) -> Result<(), TcpConnectionHistoryError> {
-        enforce_buffer_cap(
+        let max_entries = self.max_entries;
+        let max_bytes = self.max_bytes;
+        enforce_buffer_cap_with_limits(
             &mut self.conn,
             &self.data_dir,
+            max_entries,
+            max_bytes,
             &mut self.buffer_entries,
             &mut self.buffer_stats,
         )?;
@@ -668,8 +678,8 @@ impl TcpConnectionHistoryStore {
             TCP_STORE,
             self.buffer_entries,
             self.buffer_bytes,
-            TCP_MAX_ENTRIES,
-            TCP_MAX_BYTES,
+            self.max_entries,
+            self.max_bytes,
             TCP_RETENTION_SECONDS,
             self.buffer_stats,
         ))

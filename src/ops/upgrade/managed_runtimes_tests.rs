@@ -135,6 +135,8 @@ fn complete_phase_rollback_is_blocked_after_local_state_migration() {
     let data_dir = tmp.path().join("data");
     drop(crate::local_state::LocalStateStorage::open(&data_dir));
     let backup = paths.usr_local_bin_xp().with_extension("bak.123");
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    versioned_backup(&backup, "0.1.0");
     let backups = [RuntimeBinaryBackup {
         dest: paths.usr_local_bin_xp(),
         backup: Some(backup),

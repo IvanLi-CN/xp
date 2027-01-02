@@ -5,6 +5,7 @@ use axum::{
     extract::{Extension, Path, Query},
 };
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 use crate::uptime_monitor::{CurrentStatus, Observation, ServiceMonitor, status_is_stale};
 
@@ -13,8 +14,15 @@ use super::{
     ApiError, AppState, HistoryQuality, MAX_HISTORY_POINTS, ObserverStatus,
     ServiceMonitorStatusResponse,
 };
-use crate::http::{CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth, send_mesh_internal_read};
+#[cfg(not(test))]
+use crate::http::CLUSTER_RUNTIME_FANOUT_TIMEOUT;
+use crate::http::{InternalSignatureAuth, send_mesh_internal_read};
 use futures_util::{StreamExt as _, stream};
+
+#[cfg(not(test))]
+const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = CLUSTER_RUNTIME_FANOUT_TIMEOUT;
+#[cfg(test)]
+const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = Duration::from_millis(100);
 
 pub(super) struct MonitorStatusSnapshot {
     pub(super) quality: HistoryQuality,
@@ -52,6 +60,7 @@ pub(super) async fn monitor_status_snapshot(
         .collect::<Vec<_>>();
     let mut unreachable_node_ids = Vec::new();
     if !remote_observer_ids.is_empty() {
+        let fanout_deadline = Instant::now() + MONITOR_STATUS_FANOUT_TIMEOUT;
         let nodes = {
             let store = state.store.lock().await;
             store.list_nodes()
@@ -64,26 +73,33 @@ pub(super) async fn monitor_status_snapshot(
                 let Some(node) = node else {
                     return (node_id, None);
                 };
-                let path = local_monitor_observations_path(&monitor_id, start, now);
-                let response = send_mesh_internal_read(
-                    state,
-                    &state.mesh_client,
-                    &node,
-                    path,
-                    CLUSTER_RUNTIME_FANOUT_TIMEOUT,
-                )
-                .await;
-                let payload = match response {
-                    Ok(response) if response.status().is_success() => remote_monitor_observations(
-                        response
-                            .json::<LocalMonitorObservationsResponse>()
-                            .await
-                            .ok(),
-                        &monitor_id,
-                        &node_id,
-                    ),
-                    _ => None,
-                };
+                let remaining = fanout_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return (node_id, None);
+                }
+                let expected_node_id = node_id.clone();
+                let payload = tokio::time::timeout(remaining, async move {
+                    let path = local_monitor_observations_path(&monitor_id, start, now);
+                    let response =
+                        send_mesh_internal_read(state, &state.mesh_client, &node, path, remaining)
+                            .await;
+                    match response {
+                        Ok(response) if response.status().is_success() => {
+                            remote_monitor_observations(
+                                response
+                                    .json::<LocalMonitorObservationsResponse>()
+                                    .await
+                                    .ok(),
+                                &monitor_id,
+                                &expected_node_id,
+                            )
+                        }
+                        _ => None,
+                    }
+                })
+                .await
+                .ok()
+                .flatten();
                 (node_id, payload)
             }
         }))

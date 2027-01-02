@@ -3,7 +3,7 @@ use std::path::Path;
 use rusqlite::{Connection, params};
 
 use crate::{
-    history_buffer::{self, BufferDropStats, TCP_MAX_BYTES, TCP_MAX_ENTRIES},
+    history_buffer::{self, BufferDropStats},
     sqlite_maintenance::{DRAIN_VACUUM_PAGES, maintain_local_sqlite},
 };
 
@@ -13,22 +13,6 @@ pub(super) fn tcp_buffer_bytes(connection: &Connection) -> Result<u64, rusqlite:
     let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
     let live_pages = pages.saturating_sub(freelist).max(0) as u64;
     Ok(live_pages.saturating_mul(page_size.max(0) as u64))
-}
-
-pub(super) fn enforce_buffer_cap(
-    connection: &mut Connection,
-    data_dir: &Path,
-    entries: &mut u64,
-    stats: &mut BufferDropStats,
-) -> Result<(), rusqlite::Error> {
-    enforce_buffer_cap_with_limits(
-        connection,
-        data_dir,
-        TCP_MAX_ENTRIES,
-        TCP_MAX_BYTES,
-        entries,
-        stats,
-    )
 }
 
 pub(super) fn enforce_buffer_cap_with_limits(

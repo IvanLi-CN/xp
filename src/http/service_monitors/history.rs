@@ -14,7 +14,10 @@ use super::{
 
 use crate::{
     http::ApiError,
-    uptime_monitor::{ExpectedSlotRange, current_status, normalized_observer_set, status_is_stale},
+    uptime_monitor::{
+        ExpectedSlotRange, MonitorLifecycle, current_status, normalized_observer_set,
+        status_is_stale,
+    },
 };
 
 pub(super) async fn admin_get_service_monitor_history(
@@ -22,8 +25,15 @@ pub(super) async fn admin_get_service_monitor_history(
     Path(monitor_id): Path<String>,
     Query(query): Query<HistoryQuery>,
 ) -> Result<Json<ServiceMonitorHistoryResponse>, ApiError> {
-    let _monitor = super::monitor_for(&state, &monitor_id).await?;
+    let monitor = super::monitor_for(&state, &monitor_id).await?;
     let local_node_id = state.cluster.node_id.clone();
+    if let Some(observer_id) = query.observer_id.as_deref()
+        && observer_id != local_node_id
+    {
+        return Err(ApiError::invalid_request(
+            "observer_id must match the local node",
+        ));
+    }
     let now = super::now_unix_seconds();
     let end = query.to.unwrap_or(now).min(now);
     let start = query
@@ -85,6 +95,25 @@ pub(super) async fn admin_get_service_monitor_history(
         let bucket_start = observation.observed_at_unix_seconds / seconds * seconds;
         let rollup = buckets.entry(bucket_start).or_default();
         rollup.record(&observation);
+    }
+    if monitor.lifecycle == MonitorLifecycle::Active {
+        let retention_start = now.saturating_sub(24 * 60 * 60);
+        let schedule_start = monitor
+            .revision_effective_at_unix_seconds
+            .max(start)
+            .max(retention_start);
+        let schedule_end = end.min(now);
+        if schedule_start <= schedule_end {
+            let interval = u64::from(monitor.interval_seconds.max(60));
+            let mut slot = schedule_start.div_ceil(interval).saturating_mul(interval);
+            while slot <= schedule_end {
+                expected_slots.insert(slot);
+                let Some(next) = slot.checked_add(interval) else {
+                    break;
+                };
+                slot = next;
+            }
+        }
     }
     let first_bucket = start / seconds * seconds;
     let last_bucket = end / seconds * seconds;

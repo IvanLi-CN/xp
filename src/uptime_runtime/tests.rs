@@ -104,13 +104,13 @@ async fn records_local_buffer_status_without_pending_queue() {
 async fn buffer_cap_drops_oldest_observation_and_records_wall_clock_drop() {
     let temporary = TempDir::new().unwrap();
     let handle = UptimeHandle::load(temporary.path()).unwrap();
-    handle.record(observation(60)).await.unwrap();
-    handle.record(observation(120)).await.unwrap();
-    let before = history_buffer::current_unix_seconds();
     {
         let mut runtime = handle.inner.lock().await;
-        enforce_buffer_cap_with_limits(&mut runtime, 1, UPTIME_MAX_BYTES).unwrap();
+        runtime.max_entries = 1;
     }
+    let before = history_buffer::current_unix_seconds();
+    handle.record(observation(60)).await.unwrap();
+    handle.record(observation(120)).await.unwrap();
     let status = handle.buffer_status().await.unwrap();
     assert_eq!(status.entries, 1);
     assert_eq!(status.dropped_oldest_total, 1);

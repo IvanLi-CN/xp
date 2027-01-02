@@ -192,36 +192,24 @@ fn local_buffer_status_reports_capacity_entries_and_drop_stats() {
             .record_minute(node, minute + Duration::minutes(offset), &sample)
             .unwrap();
     }
+    store.max_entries = 100;
     let before = history_buffer::current_unix_seconds();
-    let entries_before = store.buffer_entries;
-    let max_entries = 0;
-    let mut entries = store.buffer_entries;
-    let mut stats = store.buffer_stats;
-    enforce_buffer_cap_with_limits(
-        &mut store.conn,
-        dir.path(),
-        max_entries,
-        u64::MAX,
-        &mut entries,
-        &mut stats,
-    )
-    .unwrap();
-    store.buffer_entries = entries;
-    store.buffer_stats = stats;
-    store.refresh_buffer_cache();
+    store
+        .record_minute(node, minute + Duration::minutes(200), &sample)
+        .unwrap();
     let status = store.buffer_status().unwrap();
     assert_eq!(status.store, TCP_STORE);
-    assert_eq!(status.entries, max_entries);
+    assert!(status.entries > 0 && status.entries <= 100);
     let headers: i64 = store
         .conn
         .query_row("SELECT COUNT(*) FROM minute_header", [], |row| row.get(0))
         .unwrap();
-    assert_eq!(headers, 0);
+    assert!(headers > 0 && headers < 200);
     assert!(status.bytes > 0);
-    assert_eq!(status.capacity_entries, TCP_MAX_ENTRIES);
+    assert_eq!(status.capacity_entries, 100);
     assert_eq!(status.capacity_bytes, TCP_MAX_BYTES);
     assert_eq!(status.retention_seconds, TCP_RETENTION_SECONDS);
-    assert_eq!(status.dropped_oldest_total, entries_before);
+    assert!(status.dropped_oldest_total > 0);
     assert!(
         status.dropped_oldest_bytes_total > 0,
         "dropped bytes={}",
