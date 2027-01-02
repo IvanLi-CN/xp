@@ -116,7 +116,11 @@ jobs:
           # The separate manual proxy profile has no runner time on build samples.
           gh api --paginate "${jobs_url}" | jq -s '
             if all(.[]; .jobs | type == "array") then
-              {jobs: [.[].jobs[] | select(.name != "proxy-runtime" or .conclusion != "skipped")]}
+              {jobs: [.[].jobs[] | select(
+                .conclusion != "skipped"
+                or (.name != "proxy-runtime"
+                    and (.name | endswith("/ client-ui") | not))
+              )]}
             else error("jobs page shape") end
           ' > jobs.json
           gh api --paginate "${artifacts_url}" \

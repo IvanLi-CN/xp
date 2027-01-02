@@ -29,6 +29,8 @@
   接口默认失败及 CI UI/Android 测试覆盖。
 - 2027-01-02：按最终净室评审修复 Android host-reload 端口回滚校验与失败后不重发 reload、
   结构化本地入站错误分类、共享 Slint PortControl、移除测试专用混合监听 API 与重载探测兜底。
+- 2027-01-02：CI 将 UI/Android 检查拆入不写 target cache 的 `client-ui` job，并将
+  `docker-smoke` 超时提升到 15 分钟以容纳冷构建收尾。
 
 ## Replacements / Background
 
