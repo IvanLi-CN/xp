@@ -412,6 +412,7 @@ async fn forwarding_raft_facade_client_write_forwards_to_leader() -> anyhow::Res
     let mesh_client = xp::control_plane_mesh::MeshAwareHttpClient::new(reqwest::Client::new());
     let forwarding = ForwardingRaftFacade::try_new(
         follower.raft(),
+        follower.metrics(),
         mesh_client,
         cluster_ca_key_pem
             .clone()

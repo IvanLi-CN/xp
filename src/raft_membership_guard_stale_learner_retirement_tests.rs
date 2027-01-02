@@ -70,6 +70,7 @@ async fn stale_learner_retirement_removes_only_the_confirmed_learner_and_cleans_
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: retain_values.clone(),

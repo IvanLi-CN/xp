@@ -141,12 +141,6 @@ impl RaftMetricsReceiver {
         this
     }
 
-    pub fn from_openraft(
-        inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
-    ) -> Self {
-        Self::new_openraft(inner)
-    }
-
     pub fn borrow(&self) -> tokio::sync::watch::Ref<'_, RaftMetrics> {
         use openraft::async_runtime::WatchReceiver as _;
         let tracker = self.last_leader_contact_at.clone();

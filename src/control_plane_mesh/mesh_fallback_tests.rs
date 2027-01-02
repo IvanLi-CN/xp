@@ -12,6 +12,12 @@ use std::sync::{
 };
 use tokio::sync::Notify;
 
+impl MeshAwareHttpClient {
+    pub(crate) async fn open_public_circuit_for_test(&self, peer_id: &str) {
+        let _ = self.circuits.record_public_failure(peer_id).await;
+    }
+}
+
 #[test]
 fn direct_mesh_requires_a_fresh_verified_receipt() {
     let mut peer = primary_reverse_target(None, "https://public.example".to_owned());

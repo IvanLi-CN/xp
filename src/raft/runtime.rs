@@ -57,21 +57,16 @@ fn build_openraft_config(
     cluster_name: String,
     options: RaftRuntimeOptions,
 ) -> anyhow::Result<openraft::Config> {
+    let config = build_production_openraft_config(cluster_name, options);
+    #[cfg(test)]
     let config = {
-        #[cfg(test)]
-        {
-            openraft::Config {
-                cluster_name,
-                enable_elect: options.enable_elect,
-                enable_pre_vote: Some(true),
-                enable_leader_restore: Some(true),
-                ..Default::default()
-            }
-        }
-
-        #[cfg(not(test))]
-        {
-            build_production_openraft_config(cluster_name, options)
+        let defaults = openraft::Config::default();
+        openraft::Config {
+            heartbeat_interval: defaults.heartbeat_interval,
+            election_timeout_min: defaults.election_timeout_min,
+            election_timeout_max: defaults.election_timeout_max,
+            install_snapshot_timeout: defaults.install_snapshot_timeout,
+            ..config
         }
     };
 

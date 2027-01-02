@@ -110,6 +110,7 @@ async fn unreachable_voter_eviction_requires_a_previewed_mapped_voter_and_endpoi
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: retain_values.clone(),
@@ -580,6 +581,7 @@ async fn absent_eviction_removes_a_desired_state_node_without_a_raft_identity() 
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx: _metrics_tx,
         retain_values: retain_values.clone(),

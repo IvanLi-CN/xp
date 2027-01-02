@@ -106,7 +106,8 @@
   node's outer SPA fallback) as a Pre-Vote grant so a mixed-version rolling upgrade stays live,
   and MUST treat signed 404 responses or transport failures as `RPCError::Unreachable`, never as
   a grant. The legacy 404 allowance MUST accept the unsigned 404 on the production signed/Mesh
-  path without recording a protocol failure or opening a peer circuit breaker.
+  path and the `CircuitOpen` direct-recovery path without recording a protocol failure or
+  opening a peer circuit breaker.
 - OpenRaft 0.10 removed-leader step-down MUST use the signed internal
   `POST /raft/transfer-leader` RPC when available; an old peer's 404 or transport failure MUST be
   reported unreachable and fall back to normal lease expiry; the legacy-404 allowance MUST NOT
@@ -128,8 +129,9 @@
   300 seconds, even when `leader_api_base_url` still names the stale leader, while reporting a
   shorter empty-URL startup transient as `INFO cluster_leader_startup_transient`. It MUST fail
   `cluster_applied` when local `last_log_index - (last_applied or 0)` exceeds 1000 entries,
-  treating asymmetric null applied/log indices as transient unless the numeric log index proves
-  excess lag.
+  treating asymmetric null or missing applied/log indices as transient unless the available
+  numeric value proves excess lag or contradicts the other index (for example numeric
+  `last_applied` with null/missing `last_log_index` fails).
 - Additive fields absent from an older server MUST preserve the prior audit behavior; explicit
   malformed values MUST fail normalization.
 - The existing `cluster_role` and `cluster_sync` checks and `/api/health` readiness contract MUST

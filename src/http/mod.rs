@@ -18,7 +18,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     convert::Infallible,
     path::PathBuf,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, OnceLock, atomic::Ordering},
     time::Instant as StdInstant,
 };
 use tokio::{
@@ -48,6 +48,19 @@ mod tcp_connection_compact;
 mod tcp_connection_peer;
 mod tcp_connections;
 mod unreachable_voter_eviction;
+static PROCESS_STARTED_AT: OnceLock<StdInstant> = OnceLock::new();
+
+/// Records process start before the runtime and router are built.
+pub fn mark_process_started() {
+    let _ = PROCESS_STARTED_AT.set(StdInstant::now());
+}
+
+fn process_started_at() -> StdInstant {
+    PROCESS_STARTED_AT
+        .get()
+        .copied()
+        .unwrap_or_else(StdInstant::now)
+}
 use crate::{
     admin_token::{AdminTokenHash, AdminTokenVerifier, AdminTokenVerifyError},
     cloudflared_supervisor::CloudflaredHealthHandle,
@@ -1163,7 +1176,7 @@ fn build_router_with_mesh_telemetry_inner(
     let exported_monitor = resource_monitoring.clone();
     let app_state = AppState {
         config: Arc::new(config),
-        started_at: StdInstant::now(),
+        started_at: process_started_at(),
         store,
         repository_replica: Arc::new(Mutex::new(repository_replica)),
         repository_query_gate: Arc::new(Semaphore::new(1)),

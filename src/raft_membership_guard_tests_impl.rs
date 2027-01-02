@@ -35,6 +35,7 @@ mod unreachable_eviction;
 struct RepairingRaft {
     inner: LocalRaft,
     metrics: openraft_rt_tokio::TokioWatchReceiver<crate::raft::types::RaftMetrics>,
+    receiver: crate::raft::types::RaftMetricsReceiver,
     metrics_tx: openraft_rt_tokio::TokioWatchSender<crate::raft::types::RaftMetrics>,
     retain_values: Arc<Mutex<Vec<bool>>>,
     fail_next_membership_change: Arc<AtomicBool>,
@@ -42,7 +43,7 @@ struct RepairingRaft {
 
 impl RaftFacade for RepairingRaft {
     fn metrics(&self) -> crate::raft::types::RaftMetricsReceiver {
-        self.metrics.clone().into()
+        self.receiver.clone()
     }
 
     fn client_write(
@@ -203,6 +204,7 @@ async fn stale_learner_recovery_requires_an_exact_preview_and_completes_restore(
     let recovery_metrics_tx = metrics_tx.clone();
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: Arc::new(Mutex::new(Vec::new())),
@@ -523,6 +525,7 @@ async fn orphan_voter_repair_resumes_after_an_uncertain_remove_voters_request() 
     let fail_next_membership_change = Arc::new(AtomicBool::new(false));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
+        receiver: metrics_rx.clone().into(),
         metrics: metrics_rx,
         metrics_tx,
         retain_values: retain_values.clone(),

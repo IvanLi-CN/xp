@@ -314,10 +314,14 @@ impl HttpNetwork {
                     for (name, value) in &headers {
                         request = request.header(name, value);
                     }
-                    request
+                    let response = request
                         .send()
                         .await
-                        .context("Raft direct recovery request")?
+                        .context("Raft direct recovery request")?;
+                    if allow_legacy_raft_not_found && legacy_raft_route_not_found(&response) {
+                        return Ok(None);
+                    }
+                    response
                 }
                 Err(error) => return Err(anyhow::anyhow!(error.to_string())),
             }
@@ -330,7 +334,7 @@ impl HttpNetwork {
                 .json(req)
                 .send()
                 .await?;
-            if allow_legacy_raft_not_found && resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if allow_legacy_raft_not_found && legacy_raft_route_not_found(&resp) {
                 return Ok(None);
             }
             resp
@@ -557,6 +561,13 @@ fn normalize_legacy_snapshot_request(rpc: &mut InstallSnapshotRequest<TypeConfig
         crate::raft::types::snapshot_id_for_log_id(rpc.meta.last_log_id.as_ref());
 }
 
+fn legacy_raft_route_not_found(response: &reqwest::Response) -> bool {
+    response.status() == reqwest::StatusCode::NOT_FOUND
+        && !response
+            .headers()
+            .contains_key(crate::internal_auth::INTERNAL_ACK_HEADER)
+}
+
 /// An unreachable voter must not be retried at the default 500 ms cadence forever. Start at two
 /// seconds and cap at one minute so a dead peer costs an idle healthy node almost no work.
 fn unreachable_backoff() -> Backoff {
@@ -718,6 +729,106 @@ mod tests {
         .expect("a 0.9 peer without the pre-vote route grants for rolling upgrades");
         assert!(response.vote_granted);
         assert_eq!(response.vote, vote);
+        let _ = shutdown_tx.send(());
+        join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_vote_rejects_signed_404() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async {
+                (
+                    axum::http::StatusCode::NOT_FOUND,
+                    [(crate::internal_auth::INTERNAL_ACK_HEADER, "signed-ack")],
+                )
+            });
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        let mut factory = HttpNetworkFactory::new();
+        let node = NodeMeta {
+            name: "signed-404-peer".to_owned(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
+            raft_endpoint: format!("http://{addr}"),
+        };
+        let mut client = factory.new_client(2, &node).await;
+        let error = RaftNetworkV2::pre_vote(
+            &mut client,
+            VoteRequest::new(Vote::new(2, 2), None),
+            RPCOption::new(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .expect_err("a signed 404 must not synthesize a Pre-Vote grant");
+        assert!(matches!(error, RPCError::Unreachable(_)));
+        let _ = shutdown_tx.send(());
+        join.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_vote_circuit_open_direct_recovery_grants_unsigned_legacy_404() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = tokio::spawn(async move {
+            axum::serve(listener, axum::Router::new())
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .unwrap();
+        });
+        let node_id = xp_test_fixtures::identifier_ulid_a();
+        let node_meta = NodeMeta {
+            name: xp_test_fixtures::primary_node_name().to_owned(),
+            api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
+            raft_endpoint: format!("http://{addr}"),
+        };
+        let temp = tempfile::tempdir().expect("temporary data directory");
+        let store = JsonSnapshotStore::load_or_init(StoreInit {
+            data_dir: temp.path().to_path_buf(),
+            bootstrap_node_id: Some(xp_test_fixtures::identifier_ulid_a().to_owned()),
+            bootstrap_node_name: xp_test_fixtures::primary_node_name().to_owned(),
+            bootstrap_access_host: xp_test_fixtures::primary_host().to_owned(),
+            bootstrap_api_base_url: xp_test_fixtures::primary_api_url().to_owned(),
+        })
+        .expect("initialize state store");
+        let ca =
+            crate::cluster_identity::generate_cluster_ca(xp_test_fixtures::primary_cluster_id())
+                .expect("cluster ca");
+        let mesh_client = crate::control_plane_mesh::build_unauthenticated_mesh_http_client()
+            .expect("mesh http client");
+        mesh_client.open_public_circuit_for_test(node_id).await;
+        let mut factory = HttpNetworkFactory {
+            client: mesh_client,
+            mesh_auth: Some(RaftMeshAuth {
+                cluster_id: xp_test_fixtures::primary_cluster_id().to_owned(),
+                sender_id: xp_test_fixtures::primary_node_id().to_owned(),
+                cluster_ca_key_pem: ca.key_pem,
+                cluster_ca_cert_pem: ca.cert_pem,
+                store: Arc::new(Mutex::new(store)),
+            }),
+        };
+        let target = raft_node_id_from_ulid(node_id).expect("target raft id");
+        let mut client = factory.new_client(target, &node_meta).await;
+        let response = RaftNetworkV2::pre_vote(
+            &mut client,
+            VoteRequest::new(Vote::new(2, 2), None),
+            RPCOption::new(std::time::Duration::from_secs(2)),
+        )
+        .await
+        .expect("circuit-open direct recovery must honor unsigned legacy 404");
+        assert!(response.vote_granted);
         let _ = shutdown_tx.send(());
         join.await.unwrap();
     }

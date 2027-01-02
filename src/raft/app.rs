@@ -243,7 +243,7 @@ pub struct RealRaft {
 
 impl RealRaft {
     pub fn new(raft: Raft) -> Self {
-        let metrics = RaftMetricsReceiver::from_openraft(raft.metrics());
+        let metrics = RaftMetricsReceiver::from(raft.metrics());
         Self { raft, metrics }
     }
 
@@ -370,8 +370,10 @@ pub struct ForwardingRaftFacade {
 }
 
 impl ForwardingRaftFacade {
+    #[allow(clippy::too_many_arguments)]
     pub fn try_new(
         raft: Raft,
+        metrics: RaftMetricsReceiver,
         mesh_client: MeshAwareHttpClient,
         cluster_ca_key_pem: String,
         cluster_ca_pem: &str,
@@ -379,7 +381,6 @@ impl ForwardingRaftFacade {
         local_node_id: String,
         store: Arc<tokio::sync::Mutex<JsonSnapshotStore>>,
     ) -> anyhow::Result<Self> {
-        let metrics = RaftMetricsReceiver::from_openraft(raft.metrics());
         Ok(Self {
             raft,
             metrics,

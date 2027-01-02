@@ -112,6 +112,7 @@ fn main() -> Result<()> {
 
 #[cfg(not(xp_missing_web_dist))]
 fn main() -> Result<()> {
+    xp::http::mark_process_started();
     // Configure glibc before Tokio creates worker threads and their allocator arenas.
     // musl and other allocators do not expose this glibc-specific control.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -562,7 +563,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
                 quota_limit_bytes: 0,
                 quota_reset: xp::domain::NodeQuotaReset::default(),
             };
-            bootstrap_upsert_node(raft.raft(), node).await?;
+            bootstrap_upsert_node(raft.raft(), raft.metrics(), node).await?;
         }
     }
 
@@ -652,6 +653,7 @@ async fn run_server(config: xp::config::Config) -> Result<()> {
     let raft_facade: Arc<dyn xp::raft::app::RaftFacade> =
         Arc::new(xp::raft::app::ForwardingRaftFacade::try_new(
             raft.raft(),
+            raft.metrics(),
             mesh_client.clone(),
             cluster_ca_key_pem_required.clone(),
             &cluster_ca_pem,
@@ -822,13 +824,10 @@ async fn wait_for_raft_leader(
 
 async fn bootstrap_upsert_node(
     raft: xp::raft::types::Raft,
+    metrics: xp::raft::types::RaftMetricsReceiver,
     node: xp::domain::Node,
 ) -> anyhow::Result<()> {
-    wait_for_raft_leader(
-        xp::raft::types::RaftMetricsReceiver::from_openraft(raft.metrics()),
-        Duration::from_secs(30),
-    )
-    .await?;
+    wait_for_raft_leader(metrics, Duration::from_secs(30)).await?;
 
     let mut backoff = Duration::from_millis(100);
     for attempt in 0..5u8 {

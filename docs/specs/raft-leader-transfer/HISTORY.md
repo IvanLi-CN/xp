@@ -26,7 +26,8 @@
 - Rolling upgrade compatibility: 0.10 peers send signed `/raft/pre-vote` and
   `/raft/transfer-leader` RPCs. A 0.9 peer lacking `/raft/pre-vote` answers an unsigned 404 and XP
   treats it as granting to keep a mixed cluster live, including the unsigned 404 from a 0.9 outer
-  SPA fallback on the production Mesh/public path; signed 404 responses and transport failures are
+  SPA fallback on the production Mesh/public and `CircuitOpen` direct-recovery paths; signed 404
+  responses and transport failures are
   never grants. Full Pre-Vote
   protection requires every voter upgraded. Named-field JSON Vote, AppendEntries, and
   ForwardToLeader messages are cross-version compatible (new fields optional); serialized error

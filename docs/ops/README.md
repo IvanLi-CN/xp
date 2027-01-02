@@ -2414,7 +2414,7 @@ sudo xp-ops xp transfer-leader --api-base-url http://127.0.0.1:62416
 The command uses the target's local cluster CA identity; it does not require an administrator
 Bearer token. It accepts only a current voter with no joint consensus, no active membership
 operation, and no unapplied local log. It triggers one local election and waits up to 30 seconds
-for `/api/cluster/info` to report that node as leader. A timeout or an older target without the
+on the node's local Raft metrics for the leader state. A timeout or an older target without the
 route fails closed; do not stop the current leader, force a different election, or edit Raft files
 to manufacture success. The command changes no membership, endpoint, user, or snapshot data.
 

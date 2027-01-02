@@ -65,8 +65,9 @@ function clusterAppliedHealthy(
   lastLogIndex: number | null | undefined,
 ): boolean {
   if (lastApplied === undefined && lastLogIndex === undefined) return true;
-  if (lastLogIndex === undefined || lastLogIndex === null) return true;
-  if (lastApplied === undefined) return false;
+  if (lastLogIndex === undefined || lastLogIndex === null) {
+    return lastApplied === undefined || lastApplied === null;
+  }
   const applied = lastApplied ?? 0;
   return (
     applied <= lastLogIndex && lastLogIndex - applied <= CLUSTER_APPLIED_LAG_FAIL

@@ -31,8 +31,8 @@
   the handler calls `Raft::pre_vote` so a peer rejects a lagging candidate without persisting a
   vote or changing its term. `HttpNetworkV2::pre_vote` treats a 0.9 peer's unsigned legacy 404
   as a grant for rolling-upgrade liveness and treats signed 404 responses or transport failures
-  as `RPCError::Unreachable`. The production
-  Mesh/public path uses a narrow unsigned-404 allowance for `/raft/pre-vote` and
+  as `RPCError::Unreachable`. The production Mesh/public and `CircuitOpen` direct-recovery paths
+  use a narrow unsigned-404 allowance for `/raft/pre-vote` and
   `/raft/transfer-leader` so a 0.9 node's outer SPA fallback does not record a protocol failure or
   open a circuit breaker; all other paths still require a signed acknowledgement.
 - OpenRaft 0.10 removed-leader step-down uses the signed internal `POST /raft/transfer-leader`
@@ -52,7 +52,7 @@
   OpenRaft clearing `last_leader_contact` on vote change) or process start. `xp-infra` normalizes
   and audits `cluster_leader` (300-second persistent leaderless/stale-contact threshold with
   transient INFO) and `cluster_applied` (1000-entry local apply-lag threshold, treating asymmetric
-  null indices as transient).
+  null/missing indices as transient unless a numeric side proves excess lag or contradiction).
 - Local Raft snapshot metadata persists the derived `snapshot_id` slot and named-field JSON Vote,
   Entry, membership, and snapshot payloads remain 0.9-readable; binary rollback can read
   0.10-written Raft data without a data-dir restore.
@@ -62,26 +62,17 @@
 
 ## Verification
 
-- `cargo fmt --all -- --check`: passed
-- `python3 scripts/check-style-budget.py`: passed
-- `bunx --no-install dprint check`: passed
-- `bun run check:fixture-policy`: 53 passed, 0 failed
-- `cargo check --lib --tests`: passed
-- `cargo clippy -- -D warnings`: passed
-- `cargo test --lib raft`: 140 passed, 0 failed
-- `cargo test --lib raft::storage::file`: 35 passed, 0 failed (includes the moved
-  `snapshot_migration` tests and persisted legacy snapshot metadata layout)
-- `cargo test --lib control_plane_mesh::mesh_fallback_tests`: 6 passed, 0 failed (includes
-  transfer-leader and signed Mesh legacy 404 coverage)
-- `cargo test --lib raft::network_http::tests`: 8 passed, 0 failed
-- `cargo test --lib pre_vote`: 5 passed, 0 failed (unsigned legacy 404 grant, production Mesh
-  fallback, unreachable failure, three-voter one-way-partition regression, and multi-voter
-  failover); 10 consecutive runs passed
-- `cargo test --lib cluster_info`: 4 passed, 0 failed (leader, leaderless follower, stale leader
-  contact follower, and vote-change leaderless duration responses)
-- `bun test` in `skills/xp-infra`: 133 passed, 12 skipped, 0 failed
-- `cargo test --test raft_replication_smoke`: 8 passed, 0 failed
-- `cargo test --test forwarding_raft_facade_forwarding`: 1 passed, 0 failed
+- Rust: `cargo fmt --all -- --check`, `cargo check --lib --tests`, `cargo clippy -- -D warnings`,
+  and targeted `cargo test` suites for `raft`, `raft::storage::file` (including
+  `snapshot_migration` and persisted legacy snapshot metadata), `raft::network_http::tests`
+  (signed/unsigned legacy 404 and CircuitOpen direct recovery),
+  `control_plane_mesh::mesh_fallback_tests`, `pre_vote`, `cluster_info`,
+  `raft_replication_smoke`, and `forwarding_raft_facade_forwarding`.
+- Pre-Vote one-way-partition regression and multi-voter failover are repeated to verify zero
+  timing flake.
+- Skill and repository gates: `bun test` in `skills/xp-infra`,
+  `python3 scripts/check-style-budget.py`, `bun run check:fixture-policy`, and
+  `bunx --no-install dprint check`.
 - Integration binaries need `web/dist/index.html`; local runs used a temporary ignored placeholder
   because the fresh worktree had no built web assets, and CI builds the real web bundle first.
 - Manual signed-route invocation on a disposable multi-voter cluster is required before production
