@@ -4,13 +4,17 @@ use crate::config::{ClientConfig, TunConfig, build_routing_snapshot_with_protect
 use crate::dispatch::Dispatcher;
 use crate::dns::Resolver;
 use crate::fetch::FetchOptions;
-use crate::local_proxy::{self, LocalProxyHandle, VlanDialerSlot, VlanPriorityCidrs};
+use crate::local_inbounds;
+use crate::local_proxy::{
+    self, LocalProxyContext, LocalProxyHandle, VlanDialerSlot, VlanPriorityCidrs,
+};
 use crate::metrics::{Metrics, MetricsSnapshot};
 use crate::netstack::{Netstack, NetstackConfig};
 use crate::packet_io::PacketIo;
 use crate::profile::ResourceProfile;
 use anyhow::{Context, Result};
 use smoltcp::wire::IpAddress;
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -50,6 +54,35 @@ pub struct RuntimeStatus {
     pub metrics: MetricsSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalInboundRuntimeStatus {
+    Listening { addr: SocketAddr },
+    Error(LocalInboundError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInboundErrorKind {
+    TargetUnavailable,
+    PortUnavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalInboundError {
+    pub kind: LocalInboundErrorKind,
+    pub message: String,
+}
+
+struct InboundSlot {
+    listen: SocketAddr,
+    target: crate::routing::PolicyTarget,
+    state: InboundState,
+}
+
+enum InboundState {
+    Running(LocalProxyHandle),
+    Failed(LocalInboundError),
+}
+
 struct PendingSnapshot {
     generation: u64,
     snapshot: crate::dispatch::RoutingSnapshot,
@@ -70,6 +103,8 @@ pub struct ClientRuntime {
     health_task: Mutex<Option<JoinHandle<()>>>,
     local_proxy: Mutex<Option<LocalProxyHandle>>,
     local_proxy_addr: Mutex<Option<SocketAddr>>,
+    local_inbounds: Mutex<BTreeMap<String, InboundSlot>>,
+    local_inbound_reconcile: tokio::sync::Mutex<()>,
     vlan_priority_cidrs: VlanPriorityCidrs,
     vlan_dialer: VlanDialerSlot,
     tun_task: Mutex<Option<JoinHandle<std::io::Result<()>>>>,
@@ -106,8 +141,10 @@ impl ClientRuntime {
             .unwrap_or_else(local_proxy::empty_vlan_dialer_slot);
         let (local_proxy, local_proxy_addr) = match options.local_proxy_listen {
             Some(listen) => {
-                let handle = local_proxy::spawn_with_vlan_dialer(
+                let allow_lan = local_inbounds::allow_lan(config);
+                let handle = local_proxy::spawn_system_proxy_with_vlan_dialer(
                     listen,
+                    allow_lan,
                     Arc::clone(&dispatcher),
                     Arc::clone(&resolver),
                     Arc::clone(&metrics),
@@ -124,7 +161,7 @@ impl ClientRuntime {
             Arc::clone(&dispatcher),
             Arc::clone(&resolver),
         ));
-        Ok(Self {
+        let runtime = Self {
             profile: options.profile,
             generation: AtomicU64::new(1),
             next_prepared: AtomicU64::new(2),
@@ -138,25 +175,55 @@ impl ClientRuntime {
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
             local_proxy_addr: Mutex::new(local_proxy_addr),
+            local_inbounds: Mutex::new(BTreeMap::new()),
+            local_inbound_reconcile: tokio::sync::Mutex::new(()),
             vlan_priority_cidrs,
             vlan_dialer,
             tun_task: Mutex::new(None),
-        })
+        };
+        runtime.reconcile_local_inbounds(config).await;
+        Ok(runtime)
     }
 
     pub fn local_proxy_addr(&self) -> Option<SocketAddr> {
         *self.local_proxy_addr.lock().expect("local proxy addr")
     }
 
-    /// Attaches a pre-bound loopback mixed proxy listener to this running runtime.
+    pub fn local_inbound_statuses(&self) -> BTreeMap<String, LocalInboundRuntimeStatus> {
+        self.local_inbounds
+            .lock()
+            .expect("local inbounds")
+            .iter()
+            .map(|(key, slot)| {
+                let status = match &slot.state {
+                    InboundState::Running(handle) => LocalInboundRuntimeStatus::Listening {
+                        addr: handle.local_addr(),
+                    },
+                    InboundState::Failed(error) => LocalInboundRuntimeStatus::Error(error.clone()),
+                };
+                (key.clone(), status)
+            })
+            .collect()
+    }
+
+    /// Attaches a pre-bound loopback or LAN-shared mixed proxy listener to this running runtime.
     pub fn attach_local_proxy(&self, listener: std::net::TcpListener) -> Result<SocketAddr> {
         let _guard = tokio::runtime::Handle::try_current()
             .context("attach_local_proxy requires active Tokio runtime")?;
+        let local_addr = listener.local_addr().context("local proxy local_addr")?;
+        let allow_lan = if local_addr.ip().is_unspecified() {
+            true
+        } else if local_addr.ip().is_loopback() {
+            false
+        } else {
+            anyhow::bail!("local proxy listen {local_addr} must be loopback or unspecified");
+        };
         if let Some(prev) = self.local_proxy.lock().expect("local proxy").take() {
             tokio::spawn(prev.shutdown());
         }
-        let handle = local_proxy::spawn_with_listener_and_vlan_dialer(
+        let handle = local_proxy::spawn_with_listener_and_lan(
             listener,
+            allow_lan,
             Arc::clone(&self.dispatcher),
             Arc::clone(&self.resolver),
             Arc::clone(&self.metrics),
@@ -267,7 +334,82 @@ impl ClientRuntime {
     /// Convenience helper combining [`prepare`](Self::prepare) and [`activate`](Self::activate).
     pub async fn reload(&self, config: &ClientConfig) -> Result<u64> {
         let generation = self.prepare(config).await?;
-        self.activate(generation)
+        let generation = self.activate(generation)?;
+        self.reconcile_local_inbounds(config).await;
+        Ok(generation)
+    }
+
+    async fn reconcile_local_inbounds(&self, config: &ClientConfig) {
+        let _guard = self.local_inbound_reconcile.lock().await;
+        let desired = desired_local_inbounds(config);
+        let snapshot = self.dispatcher.snapshot();
+        let mut removed = Vec::new();
+        {
+            let mut slots = self.local_inbounds.lock().expect("local inbounds");
+            let keys: Vec<String> = slots.keys().cloned().collect();
+            for key in keys {
+                let keep = slots.get(&key).is_some_and(|slot| {
+                    desired.get(&key).is_some_and(|want| {
+                        slot.listen == want.listen
+                            && slot.target == want.target
+                            && snapshot.pinned_target_error(&want.target).is_none()
+                            && matches!(slot.state, InboundState::Running(_))
+                    })
+                });
+                if !keep && let Some(slot) = slots.remove(&key) {
+                    removed.push(slot);
+                }
+            }
+        }
+        for slot in removed {
+            if let InboundState::Running(handle) = slot.state {
+                handle.shutdown().await;
+            }
+        }
+        let mut started = Vec::new();
+        let context = LocalProxyContext {
+            dispatcher: Arc::clone(&self.dispatcher),
+            resolver: Arc::clone(&self.resolver),
+            metrics: Arc::clone(&self.metrics),
+            vlan_cidrs: Arc::clone(&self.vlan_priority_cidrs),
+            vlan_dialer: Arc::clone(&self.vlan_dialer),
+        };
+        for (key, want) in desired {
+            if self
+                .local_inbounds
+                .lock()
+                .expect("local inbounds")
+                .contains_key(&key)
+            {
+                continue;
+            }
+            let state = if let Some(reason) = snapshot.pinned_target_error(&want.target) {
+                InboundState::Failed(LocalInboundError {
+                    kind: LocalInboundErrorKind::TargetUnavailable,
+                    message: reason,
+                })
+            } else {
+                spawn_local_inbound(
+                    want.listen,
+                    want.allow_lan,
+                    want.target.clone(),
+                    context.clone(),
+                )
+                .await
+            };
+            started.push((
+                key,
+                InboundSlot {
+                    listen: want.listen,
+                    target: want.target,
+                    state,
+                },
+            ));
+        }
+        let mut slots = self.local_inbounds.lock().expect("local inbounds");
+        for (key, slot) in started {
+            slots.insert(key, slot);
+        }
     }
 
     /// Immediately evicts cached DNS answers and active transport pools without reloading.
@@ -293,6 +435,7 @@ impl ClientRuntime {
             .await?;
         let active_gen = self.activate(generation)?;
         *self.protector.lock().expect("protector") = protector;
+        self.reconcile_local_inbounds(config).await;
         Ok(active_gen)
     }
 
@@ -375,6 +518,54 @@ impl ClientRuntime {
         if let Some(proxy) = proxy {
             proxy.shutdown().await;
         }
+        let slots = std::mem::take(&mut *self.local_inbounds.lock().expect("local inbounds"));
+        for slot in slots.into_values() {
+            if let InboundState::Running(handle) = slot.state {
+                handle.shutdown().await;
+            }
+        }
+    }
+}
+
+struct DesiredInbound {
+    listen: SocketAddr,
+    allow_lan: bool,
+    target: crate::routing::PolicyTarget,
+}
+
+fn desired_local_inbounds(config: &ClientConfig) -> BTreeMap<String, DesiredInbound> {
+    let allow_lan = local_inbounds::allow_lan(config);
+    local_inbounds::entries(config)
+        .into_iter()
+        .filter(|entry| entry.available && entry.config.enabled)
+        .filter_map(|entry| {
+            let port = entry.config.port?;
+            let listen = local_inbounds::bind_addr(port, allow_lan);
+            let target = local_inbounds::target_policy_target(&entry.target);
+            Some((
+                entry.key,
+                DesiredInbound {
+                    listen,
+                    allow_lan,
+                    target,
+                },
+            ))
+        })
+        .collect()
+}
+
+async fn spawn_local_inbound(
+    listen: SocketAddr,
+    allow_lan: bool,
+    target: crate::routing::PolicyTarget,
+    context: LocalProxyContext,
+) -> InboundState {
+    match local_proxy::spawn_local_inbound(listen, allow_lan, target, context).await {
+        Ok(handle) => InboundState::Running(handle),
+        Err(error) => InboundState::Failed(LocalInboundError {
+            kind: LocalInboundErrorKind::PortUnavailable,
+            message: format!("{error:#}"),
+        }),
     }
 }
 

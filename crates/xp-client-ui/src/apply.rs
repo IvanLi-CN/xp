@@ -3,10 +3,11 @@
 use crate::controller::UiFilterState;
 use crate::platform::VlanSubnetHostState;
 use crate::{
-    GroupMemberItem, MainWindow, PolicyGroupItem, QuotaLimitItem, RuleDiagnosticItem,
-    RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem, VirtualLanSubnetItem,
+    GroupMemberItem, LocalInboundItem, MainWindow, PolicyGroupItem, QuotaLimitItem,
+    RuleDiagnosticItem, RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem,
+    VirtualLanSubnetItem,
 };
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use xp_client::config::ClientIngressMode;
 use xp_client::routing::RoutingMode;
@@ -396,6 +397,49 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         })
         .collect();
     win.set_quota_limits(ModelRc::from(Rc::new(VecModel::from(quota_items))));
+    let local_inbound_items: Vec<LocalInboundItem> = view
+        .local_inbounds
+        .iter()
+        .map(|entry| LocalInboundItem {
+            key: entry.key.clone().into(),
+            label: entry.label.clone().into(),
+            enabled: entry.enabled,
+            port_text: entry.port_text.clone().into(),
+            available: entry.available,
+            status_text: entry.status_text.clone().into(),
+            status_tone: entry.status_tone.clone().into(),
+            error_text: entry.error_text.clone().into(),
+            listening_addr: entry.listening_addr.clone().into(),
+        })
+        .collect();
+    let local_inbounds_model = win.get_local_inbounds();
+    if let Some(model) = local_inbounds_model
+        .as_any()
+        .downcast_ref::<VecModel<LocalInboundItem>>()
+    {
+        if model.row_count() == local_inbound_items.len() {
+            for (index, item) in local_inbound_items.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&item) {
+                    model.set_row_data(index, item);
+                }
+            }
+        } else {
+            model.set_vec(local_inbound_items);
+        }
+    } else {
+        win.set_local_inbounds(ModelRc::from(Rc::new(VecModel::from(local_inbound_items))));
+    }
+    win.set_allow_lan(view.allow_lan);
+    let editing_key = win.get_local_inbound_editing_key();
+    if !editing_key.is_empty()
+        && !view
+            .local_inbounds
+            .iter()
+            .any(|entry| entry.key == editing_key.as_str())
+    {
+        win.set_local_inbound_editing_key("".into());
+        win.set_local_inbound_port_draft("".into());
+    }
     state.close_to_tray = view.close_to_tray;
     state.hide_dock_icon = view.hide_dock_icon;
     state.launch_at_login = view.launch_at_login;
@@ -412,7 +456,23 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         state.initialized_disallowed_draft = true;
         win.set_disallowed_apps_draft(view.disallowed_apps.join(", ").into());
     }
-    win.set_mixed_listen(view.mixed_listen.to_string().into());
+    let mixed_bind = if view.allow_lan {
+        format!("0.0.0.0:{}", view.mixed_listen.port())
+    } else {
+        view.mixed_listen.to_string()
+    };
+    win.set_mixed_listen_port_text(view.mixed_listen.port().to_string().into());
+    let (mixed_status, mixed_tone) = if view.connecting {
+        ("连接中".to_owned(), "warn")
+    } else if !view.connected {
+        ("未连接".to_owned(), "muted")
+    } else if view.ingress_mode == ClientIngressMode::Tun {
+        ("TUN 模式".to_owned(), "muted")
+    } else {
+        (format!("监听中 · {mixed_bind}"), "ok")
+    };
+    win.set_mixed_listen_status_text(mixed_status.into());
+    win.set_mixed_listen_status_tone(mixed_tone.into());
     win.set_onboard_error(state.onboard_error.clone().into());
     win.set_onboard_busy(state.onboard_busy);
 }

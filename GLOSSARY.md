@@ -239,6 +239,24 @@ One rendering of a user's **Membership** set for a specific consumer; the Mihomo
 the **Managed Client** feed are two projections of the same membership state, not two sources.
 _Avoid_: Second subscription, client-specific membership
 
+### Local Inbound Ports
+
+**Local Inbound Port**:
+A user-configured local mixed-proxy endpoint bound to one current `🛬 {base}` landing group or
+**Access Point**, through which a program uses that entry's egress.
+_Avoid_: Local proxy port, mixed port, node port
+
+**LAN Sharing**:
+A single global setting that controls whether all **Local Inbound Ports** and the **System Proxy
+Inbound Port** accept connections from other devices on the local network.
+_Avoid_: Public port, remote access
+
+**System Proxy Inbound Port**:
+The local mixed-proxy listener used by system proxy mode and terminal proxy commands, defaulting to
+`127.0.0.1:7890`, with editable/random port selection; LAN sharing is controlled by the global
+**LAN Sharing** switch.
+_Avoid_: System proxy port, mixed port
+
 ### Virtual LAN
 
 **Virtual LAN**:

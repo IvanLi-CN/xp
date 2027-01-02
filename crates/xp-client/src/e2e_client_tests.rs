@@ -30,7 +30,7 @@ const TUN_AF_INET: [u8; 4] = [0, 0, 0, 2];
 const FAKE_DNS_IP: [u8; 4] = [198, 51, 100, 53];
 const FAKE_ORIGIN_IP: [u8; 4] = [198, 51, 100, 42];
 
-fn scratch_dir(tag: &str) -> PathBuf {
+pub(super) fn scratch_dir(tag: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(1);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("xp-client-e2e-{tag}-{}-{n}", std::process::id()));
@@ -53,10 +53,10 @@ fn dgram_pair() -> (OwnedFd, OwnedFd) {
     unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
 }
 
-fn ss_endpoint(addr: SocketAddr) -> Endpoint {
+pub(super) fn ss_endpoint_named(id: &str, name: &str, addr: SocketAddr) -> Endpoint {
     Endpoint {
-        id: "ep-ss-e2e".to_owned(),
-        name: "Local-SS2022".to_owned(),
+        id: id.to_owned(),
+        name: name.to_owned(),
         node_id: None,
         node_name: None,
         region: None,
@@ -71,7 +71,11 @@ fn ss_endpoint(addr: SocketAddr) -> Endpoint {
     }
 }
 
-async fn spawn_ss2022_server(
+fn ss_endpoint(addr: SocketAddr) -> Endpoint {
+    ss_endpoint_named("ep-ss-e2e", "Local-SS2022", addr)
+}
+
+pub(super) async fn spawn_ss2022_server(
     direct_origin: Option<SocketAddr>,
 ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ss");
@@ -179,7 +183,9 @@ fn query_question_end(msg: &[u8]) -> Option<usize> {
     None
 }
 
-async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+pub(super) async fn spawn_http_origin(
+    body: &'static [u8],
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
     let addr = listener.local_addr().expect("origin addr");
     let task = tokio::spawn(async move {
@@ -191,7 +197,6 @@ async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
                 let mut buf = [0u8; 512];
                 let n = stream.read(&mut buf).await.unwrap_or(0);
                 if n > 0 {
-                    let body = b"origin-ok";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -204,6 +209,10 @@ async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
         }
     });
     (addr, task)
+}
+
+pub(super) async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    spawn_http_origin(b"origin-ok").await
 }
 
 #[tokio::test]

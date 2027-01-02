@@ -1,4 +1,5 @@
 use crate::{MainWindow, UiController, UiOptions};
+use slint::ComponentHandle;
 use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
 use slint::platform::{Platform, WindowAdapter};
 use std::rc::Rc;
@@ -6,6 +7,10 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 use xp_client::profile::ResourceProfile;
 use xp_client::session::ClientSession;
+use xp_test_ports::{free_port, occupy_port};
+
+#[path = "tests_prefs.rs"]
+mod prefs;
 
 struct HeadlessPlatform {
     window: Rc<MinimalSoftwareWindow>,
@@ -25,6 +30,42 @@ fn init_headless_platform() -> Rc<MinimalSoftwareWindow> {
     window
 }
 
+#[derive(Default)]
+pub(super) struct ReloadHooks {
+    reloads: std::sync::atomic::AtomicUsize,
+    disconnects: std::sync::atomic::AtomicUsize,
+    connecting: std::sync::atomic::AtomicBool,
+    fail_first: std::sync::atomic::AtomicBool,
+}
+
+impl crate::PlatformHooks for ReloadHooks {
+    fn is_connecting(&self) -> Option<bool> {
+        Some(self.connecting.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    fn reloads_connected_ingress(&self) -> bool {
+        true
+    }
+
+    fn on_ingress_config_changed(&self) -> anyhow::Result<()> {
+        self.reloads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("reload failed");
+        }
+        Ok(())
+    }
+
+    fn on_before_disconnect(&self) -> anyhow::Result<()> {
+        self.disconnects
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
 fn scratch_config() -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -36,6 +77,13 @@ fn scratch_config() -> std::path::PathBuf {
     dir.join("config.json")
 }
 
+fn wait_for(condition: &mut dyn FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !condition() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(condition(), "condition timed out");
+}
 #[test]
 fn about_view_version_and_mihomo_workflow_bind_cleanly() {
     let _sw = init_headless_platform();
@@ -162,6 +210,409 @@ rules:
     controller.refresh_now();
     assert!(win.get_has_endpoints());
 
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn local_inbound_settings_rows_and_callbacks_update_session() {
+    use slint::Model;
+
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let session = Arc::new(Mutex::new(
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session"),
+    ));
+    let sample = r#"
+mode: rule
+proxies:
+  - name: HK-01
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+proxy-groups:
+  - name: 🛬 HK-01
+    type: select
+    proxies:
+      - HK-01
+rules:
+  - MATCH,HK-01
+"#;
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .import_text_or_url(sample)
+            .await
+            .expect("import");
+    });
+    let key = rt.block_on(async {
+        session
+            .lock()
+            .await
+            .snapshot_view(false)
+            .local_inbounds
+            .iter()
+            .find(|entry| entry.key.starts_with("ap:"))
+            .expect("access point entry")
+            .key
+            .clone()
+    });
+    let win = MainWindow::new().expect("create main window");
+    let controller = UiController::new(
+        &win,
+        Arc::clone(&session),
+        rt.handle().clone(),
+        None,
+        UiOptions::default(),
+    );
+    controller.refresh_now();
+    win.set_active_screen("settings".into());
+
+    let find_row = |key: &str| {
+        let rows = win.get_local_inbounds();
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .find(|item| item.key.as_str() == key)
+            .unwrap_or_else(|| panic!("missing row {key}"))
+    };
+    let rows = win.get_local_inbounds();
+    assert_eq!(rows.row_count(), 2);
+    assert!(
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .all(|item| item.key.starts_with("ap:") || item.key.starts_with("landing:"))
+    );
+    assert!(
+        (0..rows.row_count())
+            .filter_map(|index| rows.row_data(index))
+            .any(|item| item.label.as_str() == "🛬 HK-01")
+    );
+    let initial_model = win.get_local_inbounds();
+    let initial = find_row(&key);
+    assert!(!initial.enabled);
+    assert!(initial.port_text.is_empty());
+    assert!(!win.get_allow_lan());
+
+    win.show().expect("show settings window");
+    slint::platform::update_timers_and_animations();
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft("12345".into());
+    slint::platform::update_timers_and_animations();
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::WindowActiveChanged(true));
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::KeyPressed { text: "9".into() });
+    let _ = win
+        .window()
+        .dispatch_event_with_result(slint::platform::WindowEvent::KeyReleased { text: "9".into() });
+    assert!(
+        win.get_local_inbound_port_draft().as_str() == "912345",
+        "PortEditor must focus its input when opened, draft={:?}",
+        win.get_local_inbound_port_draft().as_str()
+    );
+    win.set_local_inbound_editing_key("".into());
+    win.set_local_inbound_port_draft("".into());
+
+    let filters = controller.filters();
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft("12345".into());
+    win.invoke_begin_local_inbound_edit();
+    let stale_generation = filters
+        .lock()
+        .expect("filters")
+        .local_inbound_edit_generation;
+    win.invoke_begin_local_inbound_edit();
+    crate::actions_prefs::finish_local_inbound_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        &key,
+        stale_generation,
+    );
+    assert_eq!(win.get_local_inbound_editing_key().as_str(), key);
+    assert_eq!(win.get_local_inbound_port_draft().as_str(), "12345");
+    let current_generation = filters
+        .lock()
+        .expect("filters")
+        .local_inbound_edit_generation;
+    crate::actions_prefs::finish_local_inbound_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        &key,
+        current_generation,
+    );
+    assert!(win.get_local_inbound_editing_key().is_empty());
+    assert!(win.get_local_inbound_port_draft().is_empty());
+
+    win.invoke_toggle_local_inbound(key.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.enabled && !entry.port_text.is_empty())
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(
+        win.get_local_inbounds(),
+        initial_model,
+        "periodic refresh must reuse the local inbound model to preserve PortEditor focus"
+    );
+    let enabled_row = find_row(&key);
+    assert!(enabled_row.enabled);
+    let assigned_port = enabled_row.port_text.to_string();
+    assert!(!assigned_port.is_empty());
+
+    win.invoke_randomize_local_inbound_port(key.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.port_text != assigned_port)
+        })
+    });
+    controller.refresh_now();
+    let randomized_port = find_row(&key).port_text.to_string();
+    assert_ne!(randomized_port, assigned_port);
+
+    let edited_port = free_port("127.0.0.1", &[]).to_string();
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft(edited_port.clone().into());
+    win.invoke_save_local_inbound_port(key.clone().into(), edited_port.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session
+                .lock()
+                .await
+                .snapshot_view(false)
+                .local_inbounds
+                .iter()
+                .find(|entry| entry.key == key)
+                .is_some_and(|entry| entry.port_text == edited_port)
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(find_row(&key).port_text.as_str(), edited_port);
+
+    let initial_mixed_port =
+        free_port("127.0.0.1", &[edited_port.parse().expect("port")]).to_string();
+    win.set_mixed_listen_port_draft(initial_mixed_port.clone().into());
+    win.invoke_save_mixed_listen_port(initial_mixed_port.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session.lock().await.mixed_listen().port().to_string() == initial_mixed_port
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(
+        win.get_mixed_listen_port_text().as_str(),
+        initial_mixed_port
+    );
+    assert!(!win.get_allow_lan());
+    win.invoke_toggle_lan_sharing();
+    wait_for(&mut || rt.block_on(async { session.lock().await.snapshot_view(false).allow_lan }));
+    controller.refresh_now();
+    assert!(win.get_allow_lan());
+
+    win.invoke_randomize_mixed_listen_port();
+    wait_for(&mut || {
+        rt.block_on(async {
+            session.lock().await.mixed_listen().port().to_string() != initial_mixed_port
+        })
+    });
+    controller.refresh_now();
+    let randomized_mixed_port = win.get_mixed_listen_port_text().to_string();
+    assert_ne!(randomized_mixed_port, initial_mixed_port);
+
+    let edited_mixed_port = free_port(
+        "0.0.0.0",
+        &[
+            edited_port.parse().expect("port"),
+            randomized_mixed_port.parse().expect("port"),
+        ],
+    )
+    .to_string();
+    win.set_mixed_listen_port_draft(edited_mixed_port.clone().into());
+    win.invoke_save_mixed_listen_port(edited_mixed_port.clone().into());
+    wait_for(&mut || {
+        rt.block_on(async {
+            session.lock().await.mixed_listen().port().to_string() == edited_mixed_port
+        })
+    });
+    controller.refresh_now();
+    assert_eq!(win.get_mixed_listen_port_text().as_str(), edited_mixed_port);
+
+    if let Some(dir) = cfg_path.parent() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn connected_mixed_listen_validation_and_lan_toggle_keep_runtime() {
+    let _sw = init_headless_platform();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let cfg_path = scratch_config();
+    let session = Arc::new(Mutex::new(
+        ClientSession::load_or_init(cfg_path.clone(), ResourceProfile::Soft).expect("session"),
+    ));
+    let sample = r#"
+mode: rule
+proxies:
+  - name: HK-01
+    type: ss
+    server: 198.51.100.10
+    port: 8388
+    cipher: 2022-blake3-aes-128-gcm
+    password: "AQEBAQEBAQEBAQEBAQEBAQ==:AgICAgICAgICAgICAgICAg=="
+proxy-groups:
+  - name: 🛬 HK-01
+    type: select
+    proxies:
+      - HK-01
+rules:
+  - MATCH,HK-01
+"#;
+    rt.block_on(async {
+        session
+            .lock()
+            .await
+            .import_text_or_url(sample)
+            .await
+            .expect("import");
+    });
+    let base_port = free_port("127.0.0.1", &[]);
+    rt.block_on(async {
+        let mut guard = session.lock().await;
+        guard
+            .apply_mixed_listen_config(base_port, false)
+            .await
+            .expect("port");
+        guard.connect(None).await.expect("connect");
+    });
+    let hooks: Arc<dyn crate::PlatformHooks> = Arc::new(crate::NoopPlatformHooks);
+    let win = MainWindow::new().expect("create main window");
+    let controller = UiController::new(
+        &win,
+        Arc::clone(&session),
+        rt.handle().clone(),
+        Some(Arc::clone(&hooks)),
+        UiOptions::default(),
+    );
+    let filters = controller.filters();
+    controller.refresh_now();
+    assert!(win.get_connected());
+    assert_eq!(
+        win.get_mixed_listen_port_text().as_str(),
+        base_port.to_string()
+    );
+
+    let (occupied, occupied_port) = occupy_port("127.0.0.1", &[base_port]);
+    let err = rt
+        .block_on(crate::actions_prefs::apply_mixed_listen_change(
+            &session,
+            &hooks,
+            &filters,
+            crate::actions_prefs::MixedListenChange::SetPort(occupied_port),
+        ))
+        .expect_err("occupied port must be rejected");
+    assert!(err.to_string().contains("unavailable"), "{err:#}");
+    assert!(rt.block_on(async { session.lock().await.is_connected() }));
+    assert_eq!(
+        rt.block_on(async { session.lock().await.mixed_listen().port() }),
+        base_port
+    );
+
+    rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
+        &session,
+        &hooks,
+        &filters,
+        crate::actions_prefs::MixedListenChange::SetPort(base_port),
+    ))
+    .expect("unchanged port must be a no-op");
+    assert!(rt.block_on(async { session.lock().await.is_connected() }));
+
+    win.invoke_toggle_lan_sharing();
+    wait_for(&mut || {
+        rt.block_on(async {
+            let guard = session.lock().await;
+            guard.allow_lan()
+                && guard.is_connected()
+                && guard
+                    .active_local_proxy_addr()
+                    .is_some_and(|addr| addr.ip().is_unspecified() && addr.port() == base_port)
+        })
+    });
+    controller.refresh_now();
+    assert!(win.get_allow_lan());
+    assert!(win.get_connected());
+    assert!(
+        win.get_mixed_listen_status_text()
+            .as_str()
+            .contains(&format!("0.0.0.0:{base_port}"))
+    );
+
+    let reload_hooks = Arc::new(ReloadHooks::default());
+    reload_hooks
+        .connecting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let reload_dyn: Arc<dyn crate::PlatformHooks> = reload_hooks.clone();
+    rt.block_on(crate::actions_prefs::apply_mixed_listen_change(
+        &session,
+        &reload_dyn,
+        &filters,
+        crate::actions_prefs::MixedListenChange::ToggleAllowLan,
+    ))
+    .expect("host-owned reload must not disconnect");
+    assert_eq!(
+        reload_hooks
+            .reloads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        reload_hooks
+            .disconnects
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert!(rt.block_on(async {
+        let guard = session.lock().await;
+        guard.is_connected() && !guard.allow_lan()
+    }));
+    assert!(filters.lock().expect("filters").connecting);
+
+    let mut stale_view = rt.block_on(async { session.lock().await.snapshot_view(false) });
+    stale_view.connecting = false;
+    crate::actions::overlay_connecting(&mut stale_view, &filters.lock().expect("filters"));
+    assert!(
+        stale_view.connecting,
+        "unrelated snapshots must not clear host connecting state"
+    );
+
+    rt.block_on(async { session.lock().await.disconnect().await });
+    drop(occupied);
     if let Some(dir) = cfg_path.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }

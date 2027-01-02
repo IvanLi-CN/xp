@@ -12,6 +12,7 @@ members = [
   "crates/xp-client-android",
   "crates/xp-proxy-core",
   "crates/xp-proxy",
+  "crates/xp-test-ports",
   "crates/xp-transport",
 ]
 resolver = "2"

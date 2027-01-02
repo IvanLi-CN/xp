@@ -252,6 +252,51 @@ impl CompiledGroups {
         }
     }
 
+    /// Whether any member of `target` can eventually resolve to the legacy `PROXY` alias,
+    /// including fallback after a preferred member's pool is skipped.
+    pub fn may_select_proxy(&self, target: &PolicyTarget) -> bool {
+        let mut visited = BTreeSet::new();
+        self.may_select_proxy_inner(target, &mut visited)
+    }
+
+    fn may_select_proxy_inner(
+        &self,
+        target: &PolicyTarget,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match target {
+            PolicyTarget::Proxy => true,
+            PolicyTarget::Direct | PolicyTarget::Reject | PolicyTarget::Endpoint(_) => false,
+            PolicyTarget::Group(name) => {
+                if !visited.insert(name.clone()) {
+                    return false;
+                }
+                let result = self.groups.get(name).is_some_and(|group| {
+                    group
+                        .members
+                        .iter()
+                        .any(|member| self.member_may_select_proxy(member, visited))
+                });
+                visited.remove(name);
+                result
+            }
+        }
+    }
+
+    fn member_may_select_proxy(
+        &self,
+        member: &GroupMember,
+        visited: &mut BTreeSet<String>,
+    ) -> bool {
+        match member {
+            GroupMember::Proxy => true,
+            GroupMember::Group(name) => {
+                self.may_select_proxy_inner(&PolicyTarget::Group(name.clone()), visited)
+            }
+            GroupMember::Direct | GroupMember::Reject | GroupMember::Endpoint(_) => false,
+        }
+    }
+
     fn member_can_select_proxy(
         &self,
         member: &GroupMember,

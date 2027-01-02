@@ -1,5 +1,6 @@
 import { Theme } from "theme.slint";
 import {
+    LocalInboundItem,
     PolicyGroupItem,
     QuotaLimitItem,
     RuleDiagnosticItem,
@@ -99,6 +100,10 @@ export component MainWindow inherits Window {
     in property <string> sync-error: "";
     in property <bool> has-quota: false;
     in property <[QuotaLimitItem]> quota-limits: [];
+    in property <[LocalInboundItem]> local-inbounds: [];
+    in property <bool> allow-lan: false;
+    in-out property <string> local-inbound-editing-key: "";
+    in-out property <string> local-inbound-port-draft: "";
     in property <bool> show-desktop-prefs: true;
     in property <bool> launch-at-login: false;
     in property <bool> close-to-tray: true;
@@ -107,7 +112,11 @@ export component MainWindow inherits Window {
     in property <bool> low-memory-hard: false;
     in property <int> disallowed-app-count: 0;
     in-out property <string> disallowed-apps-draft: "";
-    in property <string> mixed-listen: "127.0.0.1:7890";
+    in property <string> mixed-listen-port-text: "7890";
+    in property <string> mixed-listen-status-text: "未连接";
+    in property <string> mixed-listen-status-tone: "muted";
+    in-out property <bool> mixed-listen-editing: false;
+    in-out property <string> mixed-listen-port-draft: "";
     in-out property <string> import-input: "";
     in property <string> onboard-error: "";
     in property <bool> onboard-busy: false;
@@ -139,7 +148,15 @@ export component MainWindow inherits Window {
     callback toggle-low-memory();
     callback save-disallowed-apps(string);
     callback copy-proxy-cmd();
+    callback begin-mixed-listen-edit();
+    callback begin-local-inbound-edit();
+    callback save-mixed-listen-port(string);
+    callback randomize-mixed-listen-port();
+    callback toggle-lan-sharing();
     callback select-theme(string);
+    callback toggle-local-inbound(string);
+    callback save-local-inbound-port(string, string);
+    callback randomize-local-inbound-port(string);
     callback toggle-vlan(string);
     callback toggle-vlan-subnet(string, string);
     callback confirm-vlan-conflict();
@@ -251,6 +268,10 @@ export component MainWindow inherits Window {
         sync-error: root.sync-error;
         has-quota: root.has-quota;
         quota-limits: root.quota-limits;
+        local-inbounds: root.local-inbounds;
+        allow-lan: root.allow-lan;
+        local-inbound-editing-key <=> root.local-inbound-editing-key;
+        local-inbound-port-draft <=> root.local-inbound-port-draft;
         show-desktop-prefs: root.show-desktop-prefs;
         launch-at-login: root.launch-at-login;
         close-to-tray: root.close-to-tray;
@@ -259,7 +280,11 @@ export component MainWindow inherits Window {
         low-memory-hard: root.low-memory-hard;
         disallowed-app-count: root.disallowed-app-count;
         disallowed-apps-draft <=> root.disallowed-apps-draft;
-        mixed-listen: root.mixed-listen;
+        mixed-listen-port-text: root.mixed-listen-port-text;
+        mixed-listen-status-text: root.mixed-listen-status-text;
+        mixed-listen-status-tone: root.mixed-listen-status-tone;
+        mixed-listen-editing <=> root.mixed-listen-editing;
+        mixed-listen-port-draft <=> root.mixed-listen-port-draft;
         theme-mode: root.theme-mode;
 
         go-back => { root.active-screen = "home"; }
@@ -272,7 +297,15 @@ export component MainWindow inherits Window {
         toggle-low-memory => { root.toggle-low-memory(); }
         save-disallowed-apps(raw) => { root.save-disallowed-apps(raw); }
         copy-proxy-cmd => { root.copy-proxy-cmd(); }
+        begin-mixed-listen-edit => { root.begin-mixed-listen-edit(); }
+        begin-local-inbound-edit => { root.begin-local-inbound-edit(); }
+        save-mixed-listen-port(port) => { root.save-mixed-listen-port(port); }
+        randomize-mixed-listen-port => { root.randomize-mixed-listen-port(); }
+        toggle-lan-sharing => { root.toggle-lan-sharing(); }
         select-theme(mode) => { root.select-theme(mode); }
+        toggle-local-inbound(key) => { root.toggle-local-inbound(key); }
+        save-local-inbound-port(key, port) => { root.save-local-inbound-port(key, port); }
+        randomize-local-inbound-port(key) => { root.randomize-local-inbound-port(key); }
     }
 
     if root.active-screen == "onboard": OnboardView {

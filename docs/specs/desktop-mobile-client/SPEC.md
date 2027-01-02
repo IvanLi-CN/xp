@@ -8,7 +8,8 @@
 - Context：`xp-client` 已有纯 Rust 协议承载、`smoltcp` 协议栈、策略路由与托管投影消费能力，
   但仅覆盖 Linux/OpenWrt 路由器形态。本主题将该客户端能力扩展到 **macOS** 与 **Android**
   终端设备，提供统一界面、免提权桌面系统代理、可选桌面全局 TUN 与 Android 系统 VPN 接入。
-- In scope：同进程 `ClientRuntime` 边界、`Slint` 共享界面层与许可合规、回环本地混合代理入口、
+- In scope：同进程 `ClientRuntime` 边界、`Slint` 共享界面层与许可合规、本地混合代理入口（默认回环，
+  显式 LAN Sharing 时局域网共享）、
   跨平台 `SocketProtector` 防回环机制、macOS `.app` 与菜单栏/系统代理/可选
   **Privileged TUN Helper**、Android `cargo-ndk` + Gradle `VpnService` 宿主、托管投影消费与
   配置存储合同。
@@ -27,7 +28,7 @@
 - **Managed Client**：以用户 `subscription_token` 消费
   `/api/sub/{subscription_token}/xp-client` 的客户端实例，不是集群节点。
 - Interface：`xp-proxy-core` / `xp-transport` / `xp-client` 提供同进程 `ClientRuntime`、
-  `PacketIo`、`SocketProtector` 与回环混合代理监听器；桌面与移动端界面由共享 `Slint` crate
+  `PacketIo`、`SocketProtector` 与本地混合代理监听器；桌面与移动端界面由共享 `Slint` crate
   直接调用 Rust 接口驱动。
 
 ## Requirements
@@ -65,8 +66,10 @@
 
 ### REQ-DMC-LOCAL-PROXY
 
-- 客户端必须提供回环本地混合代理入口，在默认仅绑定 `127.0.0.1` 的单一端口上按协议特征同时
-  受理 `SOCKS5 CONNECT` 与 `HTTP/1.1 CONNECT` / 普通 HTTP 代理请求。
+- 客户端必须提供本地混合代理入口，默认仅绑定回环地址（`127.0.0.1`，允许 `[::1]` 配置），
+  按协议特征同时受理 `SOCKS5 CONNECT` 与 `HTTP/1.1 CONNECT` / 普通 HTTP 代理请求；系统代理入站
+  端口与逐 Entry 本地入站端口可并存，具体端口配置与全局 **LAN Sharing** 由
+  `docs/specs/client-local-proxy-inbounds/SPEC.md` 定义。
 - 本地代理入口必须拒绝 `SOCKS5 UDP ASSOCIATE` 与其他非 TCP 转发请求并返回明确协议错误，
   不得静默丢弃请求。
 - 当代理请求携带域名目标时，入口必须先将主机名注入 `FlowContext.domain` 评估前置域名与端口
@@ -80,8 +83,10 @@
 - 经本地混合代理建立的会话必须与 TUN 路径共用同一套运行时 `Metrics` 记账（活跃连接数、
   总连接数、分流决策计数与双向字节数），不得在 **System Proxy Mode** 下使流量与连接统计
   恒为零。
-- 监听端口占用或绑定失败时必须返回明确错误，不得静默改绑其他端口或暴露到非回环地址。
-- Inputs：回环 `SOCKS5` 或 `HTTP/1.1` TCP 代理请求与目标地址（域名或 IP）。
+- 监听端口占用或绑定失败时必须返回明确错误，不得静默改绑其他端口或暴露到非回环地址；仅当
+  用户显式开启全局 **LAN Sharing** 时允许绑定 IPv4 通配地址并只接受局域网对端。
+- Inputs：回环或 **LAN Sharing** 通配监听的 `SOCKS5` 或 `HTTP/1.1` TCP 代理请求与目标地址
+  （域名或 IP）。
 - Outputs：交由 `PolicyRouter` 决策的双向 TCP 流，或协议级拒绝响应。
 
 ### REQ-DMC-SOCKET-PROTECT

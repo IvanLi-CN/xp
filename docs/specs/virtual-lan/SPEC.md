@@ -284,8 +284,9 @@
     `enable_for(&self, listen: SocketAddr, extra_bypass_domains: &[String])`（同步更新
     `bin/xp-client-desktop.rs` 调用点与 `system_proxy.rs` 单测），退出或卸载时按
     `SystemProxySnapshot` 精确还原；
-  - 既有 `local_proxy.rs`（同时服务 **System Proxy Mode** 与 macOS **TUN Mode** 下尽力监听的
-    `127.0.0.1:7890`）在评估 **Routing Mode** 前，仅对**字面量 IP 目标**匹配活跃挂载或避让挂起
+  - 既有 `local_proxy.rs`（同时服务 **System Proxy Mode** 与 macOS **TUN Mode** 下按配置
+    `mixed_listen` 启动的兼容本地代理；默认 `127.0.0.1:7890`，开启 LAN Sharing 时为 IPv4
+    通配，启动失败会回滚 TUN 连接）在评估 **Routing Mode** 前，仅对**字面量 IP 目标**匹配活跃挂载或避让挂起
     的组网网段（零 DNS 查询，避免 `ALL_PROXY` 环境变量把重叠局域网送入公网代理）；在 `rule` 模式
     下若未标 `no-resolve` 的规则已触发惰性受控 `Resolver` 解析且结果命中上述网段，必须**强制覆
     盖 `Proxy` 或 `Reject` 规则决策**并**直接拨号已解析的 `IpAddr` 字面量**（不得把原始域名传给
@@ -408,7 +409,8 @@
   配所属 `virtual_ip` 且通过 Hub RPF；④ 开关单条异地网段路由不重建 `utunN`、不断开其余活跃 TCP
   流，且双栈 `delete_owned_vlan_route`（`-inet6` / `-interface <utunN>` 严格接口匹配）不误删
   他方 VPN 重叠路由；⑤ **System Proxy Mode**（含 `global` 及 `ALL_PROXY`）与 **TUN Mode**
-  `127.0.0.1:7890` 下验证字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、
+  按配置 `mixed_listen`（默认 `127.0.0.1:7890`，开启 LAN Sharing 时为 IPv4 通配）下验证
+  字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、
   `global` 域名零额外本地 DNS 查询、`rule` 模式已解析 IP 命中时强制覆盖 `Proxy`/`Reject` 并直
   拨 `IpAddr` 字面量（无宿主明文 `lookup_host`）；⑥ `MacosSystemProxyManager` 保留合并原始
   `bypass_domains`、`update_bypass_domains` 在系统代理关闭时为 no-op 不污染快照，并实测

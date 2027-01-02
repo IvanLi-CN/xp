@@ -166,6 +166,8 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
     hooks.on_recover_host_state().unwrap();
     hooks.on_disallowed_apps_changed(false).unwrap();
     hooks.on_disallowed_apps_changed(true).unwrap();
+    assert!(hooks.reloads_connected_ingress());
+    hooks.on_ingress_config_changed().unwrap();
     hooks
         .on_copy_text("export ALL_PROXY=socks5://127.0.0.1:7890")
         .unwrap();
@@ -177,6 +179,7 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
             "start",
             "stop",
             "start",
+            "reload",
             "reload",
             "copy:export ALL_PROXY=socks5://127.0.0.1:7890",
         ]
@@ -346,8 +349,19 @@ fn reserve_local_proxy_port_attaches_loopback_listener_to_vpn_session() {
             .unwrap();
     });
 
+    let configured_port = engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut guard = session.lock().await;
+        let port = guard.pick_mixed_listen_port().expect("free port");
+        let allow_lan = guard.allow_lan();
+        guard
+            .apply_mixed_listen_config(port, allow_lan)
+            .await
+            .expect("set port");
+        port
+    });
     let port = engine.reserve_local_proxy_port().expect("reserve port");
-    assert!(port > 0);
+    assert_eq!(port, configured_port);
     let (tun_fd, _peer) = dgram_pair();
     engine
         .start_vpn_with_fd(tun_fd, Arc::new(|_fd| Ok(true)))
@@ -365,6 +379,44 @@ fn reserve_local_proxy_port_attaches_loopback_listener_to_vpn_session() {
         .runtime_handle()
         .block_on(async { engine.session().lock().await.active_local_proxy_addr() });
     assert_eq!(after, None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reserve_local_proxy_port_honors_lan_bind_address() {
+    let dir = scratch_dir("local-proxy-lan-handoff");
+    let engine = SingleProcessAndroidEngine::new(dir.join("config.json"), ResourceProfile::Soft)
+        .expect("engine");
+    engine.runtime_handle().block_on(async {
+        let session = engine.session();
+        let mut guard = session.lock().await;
+        guard
+            .import_text_or_url(MIHOMO_SAMPLE)
+            .await
+            .expect("import");
+        let port = guard.pick_mixed_listen_port().expect("free port");
+        let allow_lan = guard.allow_lan();
+        guard
+            .apply_mixed_listen_config(port, allow_lan)
+            .await
+            .expect("set port");
+        let port = guard.mixed_listen().port();
+        guard
+            .apply_mixed_listen_config(port, true)
+            .await
+            .expect("enable LAN");
+    });
+
+    let port = engine.reserve_local_proxy_port().expect("reserve port");
+    let (tun_fd, _peer) = dgram_pair();
+    engine
+        .start_vpn_with_fd(tun_fd, Arc::new(|_fd| Ok(true)))
+        .expect("start vpn");
+    let addr = engine
+        .runtime_handle()
+        .block_on(async { engine.session().lock().await.active_local_proxy_addr() });
+    assert_eq!(addr, Some(std::net::SocketAddr::from(([0, 0, 0, 0], port))));
+    engine.stop_vpn();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

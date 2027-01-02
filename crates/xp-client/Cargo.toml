@@ -55,3 +55,6 @@ tokio = { version = "1", features = [
 xp-proxy-core = { path = "../xp-proxy-core" }
 xp-transport = { path = "../xp-transport" }
 libc = "0.2"
+
+[dev-dependencies]
+xp-test-ports = { path = "../xp-test-ports" }

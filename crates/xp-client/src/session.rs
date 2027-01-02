@@ -8,6 +8,7 @@ use crate::daemon_util::{
     apply_imported_report, prune_empty_groups, prune_invalid_group_selections,
     remap_endpoint_references, usable_endpoints,
 };
+use crate::local_inbounds;
 use crate::local_proxy::{
     SharedVlanDialer, VlanDialerSlot, VlanPriorityCidrs, empty_vlan_dialer_slot,
     empty_vlan_priority_cidrs,
@@ -279,6 +280,14 @@ impl ClientSession {
             .mixed_listen
     }
 
+    pub fn allow_lan(&self) -> bool {
+        local_inbounds::allow_lan(&self.config)
+    }
+
+    pub fn mixed_bind_addr(&self) -> std::net::SocketAddr {
+        local_inbounds::mixed_listen_bind_addr(&self.config)
+    }
+
     pub fn active_local_proxy_addr(&self) -> Option<std::net::SocketAddr> {
         self.runtime
             .as_ref()
@@ -292,7 +301,7 @@ impl ClientSession {
         }
         let ingress = self.config.ingress.clone().unwrap_or_default();
         let listen = match ingress.mode {
-            ClientIngressMode::SystemProxy => Some(ingress.mixed_listen),
+            ClientIngressMode::SystemProxy => Some(self.mixed_bind_addr()),
             ClientIngressMode::Tun => None,
         };
         let options = RuntimeOptions {
@@ -336,7 +345,7 @@ impl ClientSession {
         }
     }
 
-    /// Attaches a pre-bound loopback mixed proxy listener to the active runtime.
+    /// Attaches a pre-bound loopback or LAN-shared mixed proxy listener to the active runtime.
     pub fn attach_local_proxy(
         &self,
         listener: std::net::TcpListener,
@@ -523,6 +532,69 @@ impl ClientSession {
 
     pub fn ingress_config(&self) -> ClientIngressConfig {
         self.config.ingress.clone().unwrap_or_default()
+    }
+
+    fn local_inbound_entry(&self, key: &str) -> Result<local_inbounds::LocalInboundEntry> {
+        local_inbounds::find_entry(&self.config, key)
+            .with_context(|| format!("unknown local inbound entry '{key}'"))
+    }
+
+    /// Enables or disables one local inbound entry; first enable allocates a port.
+    pub async fn set_local_inbound_enabled(&mut self, key: &str, enabled: bool) -> Result<()> {
+        let entry = self.local_inbound_entry(key)?;
+        let mut candidate = self.config.clone();
+        let allocated = if enabled && entry.config.port.is_none() {
+            Some(local_inbounds::allocate_port(&candidate)?)
+        } else {
+            None
+        };
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        let stored = local_inbounds::ensure_config(ingress, &entry);
+        stored.enabled = enabled;
+        if let Some(port) = allocated {
+            stored.port = Some(port);
+        }
+        let assigned_port = stored.port;
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!(
+            "local inbound '{key}' {} (port={:?})",
+            if enabled { "enabled" } else { "disabled" },
+            assigned_port
+        ));
+        Ok(())
+    }
+
+    /// Edits one local inbound port; invalid or occupied ports keep the previous value.
+    pub async fn set_local_inbound_port(&mut self, key: &str, port: u16) -> Result<()> {
+        let entry = self.local_inbound_entry(key)?;
+        if entry.config.port == Some(port) {
+            return Ok(());
+        }
+        let mut candidate = self.config.clone();
+        local_inbounds::validate_port(&candidate, key, port)?;
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        local_inbounds::ensure_config(ingress, &entry).port = Some(port);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local inbound '{key}' port updated to {port}"));
+        Ok(())
+    }
+
+    /// Picks and applies a new available port for one local inbound entry.
+    pub async fn randomize_local_inbound_port(&mut self, key: &str) -> Result<u16> {
+        let entry = self.local_inbound_entry(key)?;
+        let port = local_inbounds::allocate_port(&self.config)?;
+        let mut candidate = self.config.clone();
+        let ingress = candidate
+            .ingress
+            .get_or_insert_with(ClientIngressConfig::default);
+        local_inbounds::ensure_config(ingress, &entry).port = Some(port);
+        self.commit_config(candidate).await?;
+        crate::client_log::info(format!("local inbound '{key}' randomized port to {port}"));
+        Ok(port)
     }
 
     /// Updates optional terminal shell preferences atomically without restarting the runtime.
@@ -787,6 +859,11 @@ impl ClientSession {
             .unwrap_or(0);
         let vlan_statuses = self.vlan_manager.statuses();
         let vlan_peer_public_key = self.vlan_peer_public_key();
+        let local_inbound_statuses = self
+            .runtime
+            .as_ref()
+            .map(ClientRuntime::local_inbound_statuses)
+            .unwrap_or_default();
         build_session_view(ViewInputs {
             config: &self.config,
             profile: self.profile,
@@ -799,6 +876,7 @@ impl ClientSession {
             metrics,
             vlan_statuses: &vlan_statuses,
             vlan_peer_public_key: vlan_peer_public_key.as_deref(),
+            local_inbound_statuses: &local_inbound_statuses,
         })
     }
 }
@@ -869,3 +947,10 @@ fn zero_metrics() -> MetricsSnapshot {
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+
+#[path = "session_system_proxy.rs"]
+mod system_proxy;
+
+#[cfg(test)]
+#[path = "local_inbound_session_tests.rs"]
+mod local_inbound_tests;

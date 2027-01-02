@@ -1,6 +1,6 @@
 //! macOS desktop client binary (`XP.app`) embedding `ClientSession` and Slint UI (ADR 0056).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use slint::{CloseRequestResponse, ComponentHandle};
 use std::net::{IpAddr, SocketAddr};
@@ -159,7 +159,8 @@ impl PlatformHooks for MacosHostHooks {
                 if self.sandbox_host {
                     return Ok(());
                 }
-                if let Some(listen) = mixed_listen {
+                if mixed_listen.is_some() {
+                    let listen = session.mixed_listen();
                     let bypass = self.vlan_host.current_bypass_domains();
                     self.proxy_mgr.enable_for(listen, &bypass)?;
                     xp_client::client_log::info(format!(
@@ -196,12 +197,15 @@ impl PlatformHooks for MacosHostHooks {
                 };
                 let utun_name = helper.utun_name().to_owned();
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
+                let bind_addr = session.mixed_bind_addr();
+                let listener = xp_client::local_inbounds::bind_listener(bind_addr)
+                    .with_context(|| format!("bind TUN local proxy {bind_addr}"))?;
                 session.attach_packet_io(utun_io)?;
-                // Keep 127.0.0.1:7890 listening (without enabling system proxy) so existing
-                // proxy-aware clients and mid-switch pools do not hit ECONNREFUSED in TUN mode.
-                if let Ok(listener) = std::net::TcpListener::bind(session.mixed_listen()) {
-                    let _ = session.attach_local_proxy(listener);
-                }
+                // Keep the local mixed proxy listening (without enabling system proxy) so
+                // existing proxy-aware clients do not hit ECONNREFUSED in TUN mode.
+                session
+                    .attach_local_proxy(listener)
+                    .context("attach TUN local proxy")?;
                 xp_client::client_log::info(format!(
                     "connected mode=tun utun={utun_name} uplink={uplink_iface} mtu={mtu}"
                 ));

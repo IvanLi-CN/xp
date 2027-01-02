@@ -20,6 +20,7 @@ mod fetch_proxy;
 pub mod health;
 pub mod http;
 pub mod ingress_config;
+pub mod local_inbounds;
 pub mod local_proxy;
 pub mod metrics;
 pub mod netstack;
@@ -45,3 +46,7 @@ pub mod vlan_view;
 
 #[cfg(test)]
 mod e2e_client_tests;
+#[cfg(test)]
+mod e2e_lan_sharing_tests;
+#[cfg(test)]
+mod test_support;

@@ -192,6 +192,63 @@ export component IconCheck inherits Rectangle {
     }
 }
 
+export component IconEdit inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 14px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 5 19 L 5.8 15.2 L 15.8 5.2 L 18.8 8.2 L 8.8 18.2 Z M 14.3 6.7 L 17.3 9.7";
+    }
+}
+
+export component IconShuffle inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 14px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.8px;
+        fill: transparent;
+        commands: "M 4 7 L 8 7 L 16 17 L 20 17 M 17 14 L 20 17 L 17 20 M 4 17 L 8 17 L 11 13 M 16 7 L 20 7 M 17 4 L 20 7 L 17 10";
+    }
+}
+
+export component IconClose inherits Rectangle {
+    in property <color> tint: Theme.fg-soft;
+    in property <length> icon-size: 14px;
+    width: icon-size;
+    height: icon-size;
+    background: transparent;
+
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        stroke: root.tint;
+        stroke-width: 1.9px;
+        fill: transparent;
+        commands: "M 6 6 L 18 18 M 18 6 L 6 18";
+    }
+}
+
 export component ToggleSwitch inherits Rectangle {
     in property <bool> checked: false;
     callback toggled();

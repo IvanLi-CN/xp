@@ -85,7 +85,8 @@ Accepted（2026-12-27；2026-12-29 对齐 `desktop-mobile-client` 主干基线�
 3. **已挂载网段最高分流优先级、显式保护豁免与冲突护栏**：
    - 所有活跃挂载网段及因本地重叠而挂起避让的网段享有高于系统代理与任意 **Routing Mode** 的优
      先级，同时严格遵守桌面端零 DNS 原则：既有 `local_proxy.rs`（同时服务 **System Proxy Mode**
-     与 macOS **TUN Mode** 下的尽力监听 `127.0.0.1:7890`）在评估 **Routing Mode** 前仅对**字面
+     与 macOS **TUN Mode** 下按配置 `mixed_listen` 启动的兼容本地代理；默认 `127.0.0.1:7890`，
+     开启 LAN Sharing 时为 IPv4 通配，启动失败会回滚 TUN 连接）在评估 **Routing Mode** 前仅对**字面
      量 IP 目标**匹配活跃挂载或避让挂起的组网网段（零 DNS 查询，避免 `ALL_PROXY` 环境变量把局
      域网流量送入公网代理）；在 `rule` 模式下若未标 `no-resolve` 的规则已触发惰性受控解析且结果
      命中上述网段，必须**强制覆盖 `Proxy` 或 `Reject` 规则决策**并**直接拨号已解析的 `IpAddr`
