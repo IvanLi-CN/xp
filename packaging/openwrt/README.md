@@ -131,12 +131,14 @@ new tab keeps the page and LuCI under separate origins.
 - Hysteria2 QUIC UDP sockets are covered by `SocketProtector` / WAN interface
   binding, so hysteria2 endpoints can coexist with `wan_iface`; operators do
   not need to clear the binding.
-- The shipped `fallback-filter.geoip` flag becomes effective once a GeoIP table
-  is present; with `fallback` configured and no table, validation accepts the
-  configuration but geoip filtering stays disabled and logs a throttled warning.
-  Manual local rules must provide the table first; without `fallback`, validation
-  rejects the missing table. Profile imports fetch the country table only when
-  `subscription.import_profile_network` is enabled.
+- The shipped configuration leaves `fallback-filter.geoip` disabled because no
+  GeoIP table is bundled. To enable geoip fallback filtering, provide a
+  `routing.geoip` table and set `fallback-filter.geoip: true`; without a table
+  and without `fallback`, validation rejects the missing table, while with
+  `fallback` configured geoip filtering stays disabled and logs a throttled
+  warning. Manual local rules must provide the table first. Profile imports
+  fetch the country table only when `subscription.import_profile_network` is
+  enabled.
 
 ## LAN steering
 

@@ -139,7 +139,7 @@
 - **物理网络切换与睡眠唤醒**：`utun` 与 `IP_BOUND_IF` 在 Wi-Fi 切换、VPN 重连或合盖唤醒后
   必须重建绑定并重置失效连接池。
 - **降级到不支持 ADR 0062 的旧客户端**：恢复旧 `dns.upstream`/`dns.bootstrap_upstream`/
-  `dns.cache_entries` 字段，并移除 `sniffer`/`diagnostics.flow_decisions`/
+  `dns.cache_entries` 字段（`dns.bootstrap_upstream` 可选），并移除 `sniffer`/`diagnostics.flow_decisions`/
   `subscription.import_profile_network`。
 
 ## Remaining Gaps

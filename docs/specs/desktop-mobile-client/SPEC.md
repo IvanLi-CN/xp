@@ -60,7 +60,7 @@
   `ClientRuntime` 之间必须通过进程内 Rust API 通信。
 - 文案与交互必须遵守仓库 `PRODUCT.md` 的冷静运维风格与术语约定（保留 `node`、`endpoint`、
   `quota`、`subscription`、`token`、`Mihomo` 等术语），敏感凭据在界面与日志中必须遮蔽或
-  不回显，且界面必须明示当前仅代理 TCP、DNS 由客户端本地解析，不支持非 DNS UDP 与 QUIC。
+  不回显，且界面必须明示当前仅代理 TCP、DNS 由客户端本地解析，不支持非 DNS UDP 与 QUIC 嗅探。
 - 客户端必须遵循 **Slint Royalty-free Desktop, Mobile, and Web License v2.0**：顶层可达的
   「关于（About）」页必须内置展示官方 `AboutSlint` 署名组件，并显示与构建产物一致的版本号。
 - Inputs：用户操作、实时运行快照与构建版本元数据。

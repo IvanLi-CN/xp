@@ -177,7 +177,7 @@ xp-client (lib+bin)  ──► lib：PacketIo / netstack 桥接 / flow / 控制�
   DNS-over-TCP”与“无明文回退”已被取代。
 - `dns`/`sniffer` 字段、默认值、旧字段迁移、解析器角色、上游拨号与校验、增强模式、映射/fake-ip 池、嗅探与热重载契约以
   ADR 0062 和 `GLOSSARY.md` 为准；OpenWrt 默认配置显式启用 `fake-ip`、`nameserver=223.5.5.5:53`、
-  `fallback=1.1.1.1:53` 与 `fallback-filter.geoip=true`，`sniffer.enable=true`。
+  `fallback=1.1.1.1:53` 与 `sniffer.enable=true`；因未随包携带 GeoIP 表，默认不启用 `fallback-filter.geoip`。
 - 解析器必须实现：`nameserver-policy` 优先；`fallback-filter` 按 Mihomo 语义筛选；主/备并发（或 `fallback-lazy-query`）；
   多服务器并发首胜；`fallback-filter.geoip` 在本地缺国家表且无 `fallback` 时校验失败、有 `fallback` 时降级，
   仅在 `subscription.import_profile_network: true` 时，导入含 GEOIP 规则或启用
