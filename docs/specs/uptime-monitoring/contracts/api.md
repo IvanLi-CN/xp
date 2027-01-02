@@ -76,8 +76,8 @@ wire contract；所有时间字段均为 UTC Unix seconds，延迟为整数毫�
   failed 或 rejected；完成后含 Observation 或拒绝原因。
 - `GET /api/admin/monitors/:id/status`：返回聚合状态、freshness、quality、`partial`、
   `unreachable_node_ids` 与 Observer 状态。`partial` 与 `unreachable_node_ids` 只表示 observer
-  不可达；仅最新 Slot 不完整时只将 `quality` 降为 `partial`。响应不再包含 `capture` 字段；
-  rollup 的 `suspended` 固定为 0。`icmp_supported` 只在本机已自检时出现；
+  不可达；仅最新 Slot 不完整时只将 `quality` 降为 `partial`。响应不再包含 `capture` 字段。
+  `icmp_supported` 只在本机已自检时出现；
   远端未知时省略，客户端必须显示 `unknown` 而非 `unsupported`。
 - `GET /api/admin/monitors/:id/history`：返回本地观测聚合后的历史窗口与 `quality`，不触发
   observer fan-out。`quality` 初始为 `local_only`，在 `truncated`、缺少 expected 快照、

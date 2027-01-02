@@ -54,6 +54,8 @@ mod service_monitor_list;
 mod stale_learner_retirement;
 #[path = "tests/status_events.rs"]
 mod status_events;
+#[path = "tests/support.rs"]
+mod support;
 mod tcp_connections_compact;
 #[path = "tests/unreachable_voter_eviction.rs"]
 mod unreachable_voter_eviction;
@@ -234,17 +236,6 @@ pub(super) fn test_store_init(config: &Config, bootstrap_node_id: Option<String>
         bootstrap_node_name: config.node_name.clone(),
         bootstrap_access_host: config.access_host.clone(),
         bootstrap_api_base_url: config.api_base_url.clone(),
-    }
-}
-
-pub(super) fn node_with_api_base(node_id: &str, access_host: &str, api_base_url: &str) -> Node {
-    Node {
-        node_id: node_id.to_owned(),
-        node_name: xp_test_fixtures::label_node1_variant2().to_owned(),
-        access_host: access_host.to_owned(),
-        api_base_url: api_base_url.to_owned(),
-        quota_limit_bytes: 0,
-        quota_reset: NodeQuotaReset::default(),
     }
 }
 

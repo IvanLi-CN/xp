@@ -19,14 +19,26 @@ async fn legacy_suspended_observations_are_normalized_on_load() {
                 slot_unix_seconds INTEGER NOT NULL,
                 observed_at_unix_seconds INTEGER NOT NULL,
                 ad_hoc INTEGER NOT NULL,
+                enqueued INTEGER NOT NULL DEFAULT 0,
                 payload BLOB NOT NULL
             );
+            CREATE UNIQUE INDEX uptime_observations_scheduled_slot
+                ON uptime_observations
+                (monitor_id, revision, observer_node_id, slot_unix_seconds)
+                WHERE ad_hoc = 0;
+            CREATE INDEX uptime_observations_pending
+                ON uptime_observations (enqueued, observed_at_unix_seconds, id);
+            CREATE INDEX uptime_observations_monitor_history
+                ON uptime_observations (monitor_id, observed_at_unix_seconds, id);
+            CREATE INDEX uptime_observations_local_slot
+                ON uptime_observations (monitor_id, observer_node_id, slot_unix_seconds)
+                WHERE ad_hoc = 0;
             ",
         )
         .unwrap();
-    for (id, outcome, slot) in [
-        ("obs-suspended", "suspended", 60),
-        ("obs-error", "failure", 120),
+    for (id, outcome, error, slot) in [
+        ("obs-suspended", "suspended", None, 60),
+        ("obs-error", "failure", Some("capture_suspended"), 120),
     ] {
         let payload = serde_json::json!({
             "monitor_id": "monitor",
@@ -37,7 +49,7 @@ async fn legacy_suspended_observations_are_normalized_on_load() {
             "slot_unix_seconds": slot,
             "observed_at_unix_seconds": slot,
             "outcome": outcome,
-            "error": "capture_suspended",
+            "error": error,
             "latency_ms": null,
             "status_code": null,
             "packet_loss_percent": 0,
@@ -47,8 +59,8 @@ async fn legacy_suspended_observations_are_normalized_on_load() {
             .execute(
                 "INSERT INTO uptime_observations
                  (id, monitor_id, revision, observer_node_id, slot_unix_seconds,
-                  observed_at_unix_seconds, ad_hoc, payload)
-                 VALUES (?1, 'monitor', 1, 'node', ?2, ?2, 0, ?3)",
+                  observed_at_unix_seconds, ad_hoc, enqueued, payload)
+                 VALUES (?1, 'monitor', 1, 'node', ?2, ?2, 0, 0, ?3)",
                 params![id, slot, serde_json::to_vec(&payload).unwrap()],
             )
             .unwrap();
@@ -65,6 +77,12 @@ async fn legacy_suspended_observations_are_normalized_on_load() {
         );
         assert_eq!(observation.error, None);
     }
+    drop(handle);
+    let connection = Connection::open(&path).unwrap();
+    let version: i64 = connection
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
 }
 
 #[test]

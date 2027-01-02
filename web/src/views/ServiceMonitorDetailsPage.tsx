@@ -36,10 +36,12 @@ import {
 	CardTitle,
 } from "../components/ui/card";
 import { TableRow } from "../components/ui/table";
+import { usePrimaryClusterInfo } from "../hooks/usePrimaryBackendQueries";
 import { useAppRuntime } from "../offline/appRuntime";
 import {
 	bufferWarning,
 	mergedHistoryQuality,
+	monitorObserverContext,
 	qualityMessage,
 } from "./serviceMonitorWarnings";
 
@@ -114,6 +116,7 @@ export function ServiceMonitorDetailsPage() {
 	const runtime = useAppRuntime();
 	const capability = useApiCapability("admin.service-monitors");
 	const buffersCapability = useApiCapability("admin.history-buffers");
+	const clusterInfoQuery = usePrimaryClusterInfo();
 	const queryClient = useQueryClient();
 	const navigate = useNavigate();
 	const { pushToast } = useToast();
@@ -239,17 +242,22 @@ export function ServiceMonitorDetailsPage() {
 	const history = historyQuery.data;
 	const quality = mergedHistoryQuality(status?.quality, history?.quality);
 	const observers = status?.observers ?? [];
+	const observerNodeIds = observers.map((observer) => observer.node_id);
+	const localNodeId = clusterInfoQuery.data?.node_id;
+	const observerContext = monitorObserverContext(
+		localNodeId,
+		status === undefined ? undefined : observers,
+	);
 	const qualityNotice = quality
 		? qualityMessage(
 				quality,
 				status?.unreachable_node_ids ?? [],
-				observers.length > 1,
+				observerContext,
 			)
 		: null;
-	const bufferNotice = bufferWarning(
-		buffersQuery.data,
-		status ? observers.map((observer) => observer.node_id) : undefined,
-	);
+	const bufferNotice = status
+		? bufferWarning(buffersQuery.data, observerNodeIds)
+		: null;
 	const historyRollup = history?.points.reduce(
 		(total, point) => ({
 			expected: total.expected + point.rollup.expected,

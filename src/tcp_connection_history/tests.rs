@@ -193,6 +193,7 @@ fn local_buffer_status_reports_capacity_entries_and_drop_stats() {
             .unwrap();
     }
     store.max_entries = 100;
+    let before = history_buffer::current_unix_seconds();
     store
         .record_minute(node, minute + Duration::minutes(200), &sample)
         .unwrap();
@@ -205,6 +206,7 @@ fn local_buffer_status_reports_capacity_entries_and_drop_stats() {
         .unwrap();
     assert!(headers > 0 && headers < 200);
     assert!(status.bytes > 0);
+    assert_eq!(status.capacity_entries, 100);
     assert_eq!(status.capacity_bytes, TCP_MAX_BYTES);
     assert_eq!(status.retention_seconds, TCP_RETENTION_SECONDS);
     assert!(status.dropped_oldest_total > 0);
@@ -213,7 +215,7 @@ fn local_buffer_status_reports_capacity_entries_and_drop_stats() {
         "dropped bytes={}",
         status.dropped_oldest_bytes_total
     );
-    assert!(status.last_drop_timestamp_seconds.is_some());
+    assert!(status.last_drop_timestamp_seconds.unwrap() >= before);
     let cached = local_buffer_status(dir.path()).unwrap();
     assert_eq!(cached.capacity_entries, TCP_MAX_ENTRIES);
     assert_eq!(cached.capacity_bytes, TCP_MAX_BYTES);

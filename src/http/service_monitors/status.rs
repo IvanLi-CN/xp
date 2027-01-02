@@ -14,26 +14,41 @@ use super::{
     ApiError, AppState, HistoryQuality, MAX_HISTORY_POINTS, ObserverStatus,
     ServiceMonitorStatusResponse,
 };
-use crate::http::{CLUSTER_RUNTIME_FANOUT_TIMEOUT, InternalSignatureAuth, send_mesh_internal_read};
+use crate::http::{InternalSignatureAuth, send_mesh_internal_read};
 use futures_util::{StreamExt as _, stream};
 
-const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = CLUSTER_RUNTIME_FANOUT_TIMEOUT;
+/// Total wall-clock budget for monitor status observer fan-out. Keep it below the Web client's
+/// 8-second read timeout so slow or unreachable peers surface as `partial` instead of aborting
+/// the browser request before the response arrives.
+#[cfg(not(test))]
+const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(test)]
-const MONITOR_STATUS_TEST_FANOUT_TIMEOUT: Duration = Duration::from_millis(500);
-
-fn monitor_status_fanout_timeout() -> Duration {
-    #[cfg(test)]
-    {
-        MONITOR_STATUS_TEST_FANOUT_TIMEOUT
-    }
-    #[cfg(not(test))]
-    {
-        MONITOR_STATUS_FANOUT_TIMEOUT
-    }
-}
+const MONITOR_STATUS_FANOUT_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) fn monitor_status_deadline() -> Instant {
-    Instant::now() + monitor_status_fanout_timeout()
+    Instant::now() + MONITOR_STATUS_FANOUT_TIMEOUT
+}
+
+pub(super) const MONITOR_FANOUT_CONCURRENCY: usize = 8;
+
+fn fanout_wave_deadlines(start: Instant, end: Instant, count: usize) -> Vec<Instant> {
+    let budget_nanos = end.saturating_duration_since(start).as_nanos();
+    let count = u128::try_from(count).unwrap_or(u128::MAX).max(1);
+    let waves = count.div_ceil(MONITOR_FANOUT_CONCURRENCY as u128);
+    (0..count)
+        .map(|index| {
+            let wave = index / MONITOR_FANOUT_CONCURRENCY as u128 + 1;
+            let nanos = budget_nanos.saturating_mul(wave) / waves;
+            start + Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX))
+        })
+        .collect()
+}
+
+/// Allocate one cumulative deadline per concurrency wave so a hanging early wave cannot consume
+/// the whole list budget and starve later monitors, while healthy peers still get a usable slice.
+pub(super) fn monitor_list_fanout_deadlines(count: usize) -> Vec<Instant> {
+    let started = Instant::now();
+    fanout_wave_deadlines(started, started + MONITOR_STATUS_FANOUT_TIMEOUT, count)
 }
 
 pub(super) struct MonitorStatusSnapshot {
@@ -78,44 +93,57 @@ pub(super) async fn monitor_status_snapshot(
             store.list_nodes()
         };
         let monitor_id = monitor.monitor_id.clone();
-        let results = stream::iter(remote_observer_ids.iter().cloned().map(|node_id| {
-            let monitor_id = monitor_id.clone();
-            let node = nodes.iter().find(|node| node.node_id == node_id).cloned();
-            async move {
-                let Some(node) = node else {
-                    return (node_id, None);
-                };
-                let remaining = fanout_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return (node_id, None);
-                }
-                let expected_node_id = node_id.clone();
-                let payload = tokio::time::timeout(remaining, async move {
-                    let path = local_monitor_observations_path(&monitor_id, start, now);
-                    let response =
-                        send_mesh_internal_read(state, &state.mesh_client, &node, path, remaining)
-                            .await;
-                    match response {
-                        Ok(response) if response.status().is_success() => {
-                            remote_monitor_observations(
-                                response
-                                    .json::<LocalMonitorObservationsResponse>()
-                                    .await
-                                    .ok(),
-                                &monitor_id,
-                                &expected_node_id,
-                            )
+        let observer_deadlines =
+            fanout_wave_deadlines(Instant::now(), fanout_deadline, remote_observer_ids.len());
+        let results = stream::iter(
+            remote_observer_ids
+                .iter()
+                .cloned()
+                .zip(observer_deadlines)
+                .map(|(node_id, observer_deadline)| {
+                    let monitor_id = monitor_id.clone();
+                    let node = nodes.iter().find(|node| node.node_id == node_id).cloned();
+                    async move {
+                        let Some(node) = node else {
+                            return (node_id, None);
+                        };
+                        let remaining = observer_deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return (node_id, None);
                         }
-                        _ => None,
+                        let expected_node_id = node_id.clone();
+                        let payload = tokio::time::timeout(remaining, async move {
+                            let path = local_monitor_observations_path(&monitor_id, start, now);
+                            let response = send_mesh_internal_read(
+                                state,
+                                &state.mesh_client,
+                                &node,
+                                path,
+                                remaining,
+                            )
+                            .await;
+                            match response {
+                                Ok(response) if response.status().is_success() => {
+                                    remote_monitor_observations(
+                                        response
+                                            .json::<LocalMonitorObservationsResponse>()
+                                            .await
+                                            .ok(),
+                                        &monitor_id,
+                                        &expected_node_id,
+                                    )
+                                }
+                                _ => None,
+                            }
+                        })
+                        .await
+                        .ok()
+                        .flatten();
+                        (node_id, payload)
                     }
-                })
-                .await
-                .ok()
-                .flatten();
-                (node_id, payload)
-            }
-        }))
-        .buffer_unordered(8)
+                }),
+        )
+        .buffer_unordered(MONITOR_FANOUT_CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
         for (node_id, remote_observations) in results {
@@ -388,8 +416,13 @@ mod tests {
     }
 
     #[test]
-    fn production_fanout_budget_does_not_exceed_cluster_timeout() {
-        assert!(MONITOR_STATUS_FANOUT_TIMEOUT <= Duration::from_secs(8));
+    fn list_fanout_deadlines_are_monotonic_and_bounded() {
+        let deadlines = monitor_list_fanout_deadlines(25);
+        let now = Instant::now();
+        assert_eq!(deadlines.len(), 25);
+        assert!(deadlines.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(deadlines[0].saturating_duration_since(now) > Duration::from_millis(100));
+        assert!(deadlines[24].saturating_duration_since(now) <= MONITOR_STATUS_FANOUT_TIMEOUT);
     }
 
     #[test]

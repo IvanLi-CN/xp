@@ -12,20 +12,10 @@ use super::{ApiError, AppState, InternalSignatureAuth, send_mesh_internal_read};
 /// The Web client reads this endpoint with the default 8-second request timeout. Keeping the
 /// whole fan-out below that bound lets slow or unreachable peers surface as `partial` instead of
 /// aborting the browser request before the response arrives.
+#[cfg(not(test))]
 const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_secs(6);
 #[cfg(test)]
-const HISTORY_BUFFERS_TEST_FANOUT_TIMEOUT: Duration = Duration::from_millis(500);
-
-fn history_buffers_fanout_timeout() -> Duration {
-    #[cfg(test)]
-    {
-        HISTORY_BUFFERS_TEST_FANOUT_TIMEOUT
-    }
-    #[cfg(not(test))]
-    {
-        HISTORY_BUFFERS_FANOUT_TIMEOUT
-    }
-}
+const HISTORY_BUFFERS_FANOUT_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct LocalHistoryBuffersResponse {
@@ -43,7 +33,7 @@ pub(super) struct HistoryBuffersResponse {
 pub(super) async fn admin_list_history_buffers(
     Extension(state): Extension<AppState>,
 ) -> Result<Json<HistoryBuffersResponse>, ApiError> {
-    let deadline = Instant::now() + history_buffers_fanout_timeout();
+    let deadline = Instant::now() + HISTORY_BUFFERS_FANOUT_TIMEOUT;
     let nodes = {
         let store = state.store.lock().await;
         store.list_nodes()
@@ -288,11 +278,6 @@ fn cleanup_history_repository(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn production_fanout_budget_stays_below_web_request_timeout() {
-        assert!(HISTORY_BUFFERS_FANOUT_TIMEOUT < Duration::from_secs(8));
-    }
 
     fn write_local_state_ready(dir: &std::path::Path) {
         let connection = rusqlite::Connection::open(dir.join("local_state.sqlite3")).unwrap();

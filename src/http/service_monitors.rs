@@ -259,45 +259,48 @@ pub(super) async fn admin_list_service_monitors(
                     .is_some_and(|kind| kind != &monitor.target.kind())
         })
         .collect::<Vec<_>>();
-    let fanout_deadline = status::monitor_status_deadline();
-    let items = futures_util::stream::iter(selected.into_iter().map(|monitor| {
-        let state = &state;
-        async move {
-            // The status window is read on its own so a large 6h history can never truncate the
-            // newest observations and make the list disagree with `/status`.
-            let snapshot =
-                status::monitor_status_snapshot(state, &monitor, now, fanout_deadline).await?;
-            let observations = state
-                .uptime
-                .recent_observations(
-                    &monitor.monitor_id,
-                    now.saturating_sub(
-                        RECENT_SUMMARY_BUCKET_SECONDS
-                            .saturating_mul(RECENT_SUMMARY_BUCKET_COUNT as u64),
-                    ),
-                    now,
-                    MAX_HISTORY_POINTS.saturating_mul(32),
-                )
-                .await
-                .map_err(storage_error)?;
-            let latest = state
-                .uptime
-                .latest(&monitor.monitor_id)
-                .await
-                .map_err(storage_error)?;
-            let recent_6h = recent_history_summary(&monitor, now, latest.as_ref(), observations);
-            Ok::<_, ApiError>(ServiceMonitorSummary {
-                stale: snapshot.stale,
-                status: snapshot.status,
-                monitor,
-                quality: snapshot.quality,
-                partial: !snapshot.unreachable_node_ids.is_empty(),
-                unreachable_node_ids: snapshot.unreachable_node_ids,
-                recent_6h,
-            })
-        }
-    }))
-    .buffered(8)
+    let monitor_deadlines = status::monitor_list_fanout_deadlines(selected.len());
+    let items = futures_util::stream::iter(selected.into_iter().zip(monitor_deadlines).map(
+        |(monitor, fanout_deadline)| {
+            let state = &state;
+            async move {
+                // The status window is read on its own so a large 6h history can never truncate the
+                // newest observations and make the list disagree with `/status`.
+                let snapshot =
+                    status::monitor_status_snapshot(state, &monitor, now, fanout_deadline).await?;
+                let observations = state
+                    .uptime
+                    .recent_observations(
+                        &monitor.monitor_id,
+                        now.saturating_sub(
+                            RECENT_SUMMARY_BUCKET_SECONDS
+                                .saturating_mul(RECENT_SUMMARY_BUCKET_COUNT as u64),
+                        ),
+                        now,
+                        MAX_HISTORY_POINTS.saturating_mul(32),
+                    )
+                    .await
+                    .map_err(storage_error)?;
+                let latest = state
+                    .uptime
+                    .latest(&monitor.monitor_id)
+                    .await
+                    .map_err(storage_error)?;
+                let recent_6h =
+                    recent_history_summary(&monitor, now, latest.as_ref(), observations);
+                Ok::<_, ApiError>(ServiceMonitorSummary {
+                    stale: snapshot.stale,
+                    status: snapshot.status,
+                    monitor,
+                    quality: snapshot.quality,
+                    partial: !snapshot.unreachable_node_ids.is_empty(),
+                    unreachable_node_ids: snapshot.unreachable_node_ids,
+                    recent_6h,
+                })
+            }
+        },
+    ))
+    .buffered(status::MONITOR_FANOUT_CONCURRENCY)
     .collect::<Vec<_>>()
     .await
     .into_iter()

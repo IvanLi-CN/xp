@@ -37,10 +37,17 @@ export function historyDetail(monitor: ServiceMonitorSummary): string {
 export function qualityMessage(
 	quality: "complete" | "partial" | "local_only",
 	unreachableNodeIds: string[] = [],
-	hasOtherObservers = true,
+	context: { localIsObserver?: boolean; hasOtherObservers?: boolean } = {},
 ): string | null {
+	const localIsObserver = context.localIsObserver ?? true;
+	const hasOtherObservers = context.hasOtherObservers ?? true;
 	if (quality === "complete") return null;
-	if (quality === "local_only" && !hasOtherObservers) return null;
+	if (quality === "local_only") {
+		if (!localIsObserver) {
+			return "This node is not an observer for this monitor; history is stored only on observers.";
+		}
+		if (!hasOtherObservers) return null;
+	}
 	return quality === "partial"
 		? [
 				"History coverage is partial because some observers or slots are unavailable.",
@@ -69,12 +76,29 @@ type BufferNotice = {
 	description: string;
 };
 
+export function monitorObserverContext(
+	localNodeId: string | undefined,
+	observers: Array<{ node_id: string }> | undefined,
+): { localIsObserver: boolean; hasOtherObservers: boolean } {
+	if (observers === undefined || localNodeId === undefined) {
+		return { localIsObserver: true, hasOtherObservers: true };
+	}
+	const nodeIds = observers.map((observer) => observer.node_id);
+	return {
+		localIsObserver: nodeIds.includes(localNodeId),
+		hasOtherObservers: !(nodeIds.length === 1 && nodeIds[0] === localNodeId),
+	};
+}
+
 export function bufferWarning(
 	data: AdminHistoryBuffersResponse | undefined,
 	relevantNodeIds?: string[],
 ): BufferNotice | null {
 	if (!data) return null;
-	const relevant = relevantNodeIds ? new Set(relevantNodeIds) : null;
+	const relevant =
+		relevantNodeIds && relevantNodeIds.length > 0
+			? new Set(relevantNodeIds)
+			: null;
 	const items = relevant
 		? data.items.filter((item) => relevant.has(item.node_id))
 		: data.items;

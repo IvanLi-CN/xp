@@ -9,6 +9,7 @@ import {
 	isAttention,
 	isHealthy,
 	mergedHistoryQuality,
+	monitorObserverContext,
 	qualityMessage,
 } from "./serviceMonitorWarnings";
 
@@ -58,6 +59,33 @@ describe("service monitor history warnings", () => {
 		};
 		expect(bufferWarning(data, [primary])).toBeNull();
 		expect(bufferWarning(data, [secondary])?.description).toContain(secondary);
+		expect(bufferWarning(data, [])?.description).toContain(secondary);
+	});
+
+	it("filters buffer pressure to the monitor observer set", () => {
+		const primary = fixtureCatalog.identifier.nodePrimary();
+		const secondary = fixtureCatalog.identifier.nodeSecondary();
+		const pressured = { ...zeroBuffer, entries: 90 };
+		const data: AdminHistoryBuffersResponse = {
+			partial: false,
+			unreachable_node_ids: [],
+			items: [
+				{
+					node_id: fixtureCatalog.identifier.nodePrimary(),
+					buffers: [pressured],
+				},
+				{
+					node_id: fixtureCatalog.identifier.nodeSecondary(),
+					buffers: [pressured],
+				},
+			],
+		};
+		const notice = bufferWarning(data, [
+			fixtureCatalog.identifier.nodePrimary(),
+		]);
+		expect(notice?.title).toBe("History buffer pressure");
+		expect(notice?.description).toContain(`${primary}/uptime`);
+		expect(notice?.description).not.toContain(secondary);
 	});
 
 	it("falls back to unknown nodes when partial status has no node ids", () => {
@@ -155,12 +183,47 @@ describe("service monitor history warnings", () => {
 			"Unreachable observers: node-b.",
 		);
 		expect(qualityMessage("local_only")).toContain("this node only");
-		expect(qualityMessage("local_only", [], false)).toBeNull();
+		expect(
+			qualityMessage("local_only", [], { hasOtherObservers: false }),
+		).toBeNull();
+		expect(
+			qualityMessage("local_only", [], { localIsObserver: false }),
+		).toContain("not an observer");
 		expect(qualityMessage("complete")).toBeNull();
 		expect(mergedHistoryQuality("partial", "local_only")).toBe("partial");
 		expect(mergedHistoryQuality("complete", "local_only")).toBe("local_only");
 		expect(mergedHistoryQuality("complete", "partial")).toBe("partial");
 		expect(mergedHistoryQuality("complete", undefined)).toBe("complete");
+	});
+
+	it("classifies local observer membership and other observers", () => {
+		const primary = fixtureCatalog.identifier.nodePrimary();
+		expect(
+			monitorObserverContext(primary, [
+				{ node_id: fixtureCatalog.identifier.nodePrimary() },
+			]),
+		).toEqual({
+			localIsObserver: true,
+			hasOtherObservers: false,
+		});
+		expect(
+			monitorObserverContext(primary, [
+				{ node_id: fixtureCatalog.identifier.nodeSecondary() },
+			]),
+		).toEqual({
+			localIsObserver: false,
+			hasOtherObservers: true,
+		});
+		expect(
+			monitorObserverContext(primary, [
+				{ node_id: fixtureCatalog.identifier.nodePrimary() },
+				{ node_id: fixtureCatalog.identifier.nodeSecondary() },
+			]),
+		).toEqual({ localIsObserver: true, hasOtherObservers: true });
+		expect(monitorObserverContext(undefined, [])).toEqual({
+			localIsObserver: true,
+			hasOtherObservers: true,
+		});
 	});
 
 	it("marks partial monitors for attention and shows unreachable counts", () => {

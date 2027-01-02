@@ -6,23 +6,14 @@ use std::time::{Duration, Instant};
 async fn history_buffers_admin_bounds_remote_fanout_budget() {
     let tmp = tempfile::tempdir().unwrap();
     let (app, store) = app_with(&tmp, ReconcileHandle::noop());
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_task = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let _stream = stream;
-                tokio::time::sleep(Duration::from_secs(30)).await;
-            });
-        }
-    });
-    let remote_ids: Vec<String> = (0..17)
+    let (addr, accept_task) = super::support::spawn_hanging_listener().await;
+    let remote_ids: Vec<String> = (0..25)
         .map(|index| format!("01K000000000000000000000{index:02}"))
         .collect();
     {
         let mut store = store.lock().await;
         for remote_id in &remote_ids {
-            let node = node_with_api_base(
+            let node = super::support::node_with_api_base(
                 remote_id,
                 xp_test_fixtures::label_empty(),
                 &format!("https://{addr}"),
@@ -45,6 +36,8 @@ async fn history_buffers_admin_bounds_remote_fanout_budget() {
     let body = body_json(response).await;
     assert_eq!(body["partial"], true);
     assert_eq!(body["unreachable_node_ids"], json!(remote_ids));
+    // 25 targets at concurrency 8 span four waves; per-call 500ms budgets would take ~2s,
+    // while the shared 500ms budget finishes near 500ms. Keep a wide wall-clock margin.
     assert!(started.elapsed() < Duration::from_millis(1_100));
     accept_task.abort();
 }

@@ -1590,15 +1590,20 @@ Choose one recovery path:
 1. **Manual upgrade with a pre-upgrade `XP_DATA_DIR` backup:** stop `xp`, restore that data backup,
    keep the target binary, start `xp`, and verify `migration_completed_at` again. `xp-ops upgrade`
    never copies `XP_DATA_DIR`; do not assume this backup exists after an `xp-ops upgrade` run.
-   After `migration_completed_at` is verified, remove the preserved managed `*.bak.*`/`*.failed.*`
-   transaction artifacts and `${XP_DATA_DIR}/upgrade/diagnostics.json` as the exact manual
-   cleanup; rerun `xp-ops upgrade` only after that cleanup.
+   After `migration_completed_at` is verified, remove both the preserved managed transaction
+   artifacts and `${XP_DATA_DIR}/upgrade/diagnostics.json`; rerun `xp-ops upgrade` only after both
+   are gone. Removing only `diagnostics.json` clears the gate and lets the next `xp-ops upgrade`
+   preflight delete any remaining managed artifacts without another prompt.
 2. **No data backup, or the target binaries are the intended version:** do not restore an older
    `xp` or an older managed runtime. Repair the target runtime pair if its activation failed,
    confirm the target `xp` starts and the selected ingress runtime is healthy, then remove the
-   preserved managed `*.bak.*`/`*.failed.*` transaction artifacts and
-   `${XP_DATA_DIR}/upgrade/diagnostics.json` as the exact manual cleanup. Rerun `xp-ops upgrade`
-   only after that cleanup.
+   preserved managed transaction artifacts and `${XP_DATA_DIR}/upgrade/diagnostics.json`. Rerun
+   `xp-ops upgrade` only after both are gone.
+
+Managed transaction artifacts live beside the installed binaries: `/usr/local/bin` for `xp`,
+`xp-ops`, `xp-proxy`, `xray`, and `cloudflared`, plus `/usr/bin` when `cloudflared` is installed
+there. Match `{binary}.bak.*`, `{binary}.failed.*`, and `.{binary}.tmp.*` for those names only;
+never remove unrelated files or directories.
 
 UI notes:
 

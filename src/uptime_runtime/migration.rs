@@ -3,6 +3,10 @@ use rusqlite::{Connection, OptionalExtension};
 pub(super) fn migrate_legacy_observation_payloads(
     connection: &Connection,
 ) -> Result<(), rusqlite::Error> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    if version >= 1 {
+        return Ok(());
+    }
     connection.execute(
         "UPDATE uptime_observations
          SET payload = CAST(
@@ -19,6 +23,7 @@ pub(super) fn migrate_legacy_observation_payloads(
          END",
         [],
     )?;
+    connection.execute_batch("PRAGMA user_version = 1")?;
     Ok(())
 }
 
