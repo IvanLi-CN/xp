@@ -190,7 +190,10 @@
 
 ## Visual Evidence
 
-- None
+- Light: [assets/settings-light.png](./assets/settings-light.png)
+- Dark: [assets/settings-dark.png](./assets/settings-dark.png)
+- 生成命令：`cargo run -p xp-client-ui --example render_settings_snapshot -- <output.png> light|dark`
+- 说明：396x668 的组件级 headless Slint 渲染快照，不是 WindowServer 真实窗口截图；真实窗口捕获需主人逐次确认 `target_program` 与范围。
 
 ## References
 

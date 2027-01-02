@@ -35,6 +35,14 @@ impl PlatformHooks for AndroidPlatformHooks {
         self.engine.request_host_start_vpn()
     }
 
+    fn reloads_connected_ingress(&self) -> bool {
+        true
+    }
+
+    fn on_ingress_config_changed(&self) -> Result<()> {
+        self.engine.request_host_reload_vpn()
+    }
+
     fn on_disallowed_apps_changed(&self, currently_connected: bool) -> Result<()> {
         if currently_connected {
             self.engine.request_host_reload_vpn()?;

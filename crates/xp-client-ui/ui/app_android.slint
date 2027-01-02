@@ -106,8 +106,6 @@ export component MainWindow inherits Window {
     in property <bool> low-memory-hard: false;
     in property <int> disallowed-app-count: 0;
     in-out property <string> disallowed-apps-draft: "";
-    in property <string> mixed-listen: "127.0.0.1:7890";
-    in property <string> mixed-listen-bind: "127.0.0.1:7890";
     in property <string> mixed-listen-port-text: "7890";
     in property <string> mixed-listen-status-text: "未连接";
     in property <string> mixed-listen-status-tone: "muted";
@@ -324,8 +322,6 @@ export component MainWindow inherits Window {
                 low-memory-hard: root.low-memory-hard;
                 disallowed-app-count: root.disallowed-app-count;
                 disallowed-apps-draft <=> root.disallowed-apps-draft;
-                mixed-listen: root.mixed-listen;
-                mixed-listen-bind: root.mixed-listen-bind;
                 mixed-listen-port-text: root.mixed-listen-port-text;
                 mixed-listen-status-text: root.mixed-listen-status-text;
                 mixed-listen-status-tone: root.mixed-listen-status-tone;

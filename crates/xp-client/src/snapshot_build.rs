@@ -489,8 +489,17 @@ pub async fn build_routing_snapshot_with_protector(
     if compiled.requires_proxy(config.routing.mode) || local_inbound_needs_proxy {
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
+        let mut local_inbound_requires_selected = false;
         for target in &local_inbound_targets {
             compiled.groups.collect_dialed(target, &mut needed);
+            compiled.groups.collect_required(target, &mut strict);
+            if compiled.groups.resolve_target_readonly(target) == ResolvedTarget::Proxy {
+                local_inbound_requires_selected = true;
+            }
+        }
+        if local_inbound_requires_selected && !selected_id.is_empty() {
+            needed.insert(selected_id.clone());
+            strict.insert(selected_id.clone());
         }
         let mut selected_added = match config.routing.mode {
             RoutingMode::Rule => {

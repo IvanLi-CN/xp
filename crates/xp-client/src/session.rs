@@ -544,7 +544,7 @@ impl ClientSession {
         let entry = self.local_inbound_entry(key)?;
         let mut candidate = self.config.clone();
         let allocated = if enabled && entry.config.port.is_none() {
-            Some(local_inbounds::allocate_port(&candidate, None)?)
+            Some(local_inbounds::allocate_port(&candidate)?)
         } else {
             None
         };
@@ -585,8 +585,7 @@ impl ClientSession {
     /// Picks and applies a new available port for one local inbound entry.
     pub async fn randomize_local_inbound_port(&mut self, key: &str) -> Result<u16> {
         let entry = self.local_inbound_entry(key)?;
-        let port = local_inbounds::allocate_port(&self.config, None)?;
-        local_inbounds::validate_port(&self.config, key, port, true)?;
+        let port = local_inbounds::allocate_port(&self.config)?;
         let mut candidate = self.config.clone();
         let ingress = candidate
             .ingress

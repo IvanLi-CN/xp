@@ -165,13 +165,13 @@ fn bind_local_inbound_callbacks(
 }
 
 #[derive(Clone, Copy)]
-enum MixedListenChange {
+pub(crate) enum MixedListenChange {
     SetPort(u16),
     Randomize,
     SetAllowLan(bool),
 }
 
-async fn apply_mixed_listen_change(
+pub(crate) async fn apply_mixed_listen_change(
     session: &Arc<AsyncMutex<ClientSession>>,
     hooks: &Arc<dyn PlatformHooks>,
     change: MixedListenChange,
@@ -181,16 +181,34 @@ async fn apply_mixed_listen_change(
     let mode = guard.ingress_config().mode;
     let prev_allow_lan = guard.allow_lan();
     let prev_port = guard.mixed_listen().port();
-    if was_connected {
+    let (target_port, target_allow_lan) = match change {
+        MixedListenChange::SetPort(port) => (port, prev_allow_lan),
+        MixedListenChange::Randomize => (guard.pick_mixed_listen_port()?, prev_allow_lan),
+        MixedListenChange::SetAllowLan(allow_lan) => (prev_port, allow_lan),
+    };
+    if target_port == prev_port && target_allow_lan == prev_allow_lan {
+        return Ok(prev_port);
+    }
+    let check_bind = !(was_connected && target_port == prev_port);
+    guard.validate_mixed_listen_change(target_port, target_allow_lan, check_bind)?;
+
+    let host_reload = was_connected && hooks.reloads_connected_ingress();
+    if was_connected && !host_reload {
         let _ = hooks.on_before_disconnect();
         guard.disconnect().await;
     }
-    let mut result = match change {
-        MixedListenChange::SetPort(port) => guard.set_mixed_listen_port(port).await,
-        MixedListenChange::Randomize => guard.randomize_mixed_listen_port().await.map(|_| ()),
-        MixedListenChange::SetAllowLan(allow_lan) => guard.set_allow_lan(allow_lan).await,
-    };
-    if result.is_ok() && was_connected {
+    let mut result = guard
+        .apply_mixed_listen_config(target_port, target_allow_lan)
+        .await;
+    if result.is_ok() && host_reload {
+        result = hooks.on_ingress_config_changed();
+        if result.is_err() {
+            let _ = guard
+                .apply_mixed_listen_config(prev_port, prev_allow_lan)
+                .await;
+            let _ = hooks.on_ingress_config_changed();
+        }
+    } else if result.is_ok() && was_connected {
         let protector = hooks.protector_for(mode);
         result = match guard.connect(protector).await {
             Ok(()) => {
@@ -200,11 +218,12 @@ async fn apply_mixed_listen_change(
             Err(err) => Err(err),
         };
     }
-    if result.is_err() && was_connected {
+    if result.is_err() && was_connected && !host_reload {
         let _ = hooks.on_before_disconnect();
         guard.disconnect().await;
-        let _ = guard.set_allow_lan(prev_allow_lan).await;
-        let _ = guard.set_mixed_listen_port(prev_port).await;
+        let _ = guard
+            .apply_mixed_listen_config(prev_port, prev_allow_lan)
+            .await;
         let protector = hooks.protector_for(mode);
         if guard.connect(protector).await.is_ok() {
             let listen = guard.active_local_proxy_addr();

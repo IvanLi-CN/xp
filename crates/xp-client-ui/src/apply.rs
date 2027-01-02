@@ -7,7 +7,7 @@ use crate::{
     RuleDiagnosticItem, RuleProviderItem, RuleRowItem, SyntaxChipItem, VirtualLanItem,
     VirtualLanSubnetItem,
 };
-use slint::{ModelRc, SharedString, VecModel};
+use slint::{Model, ModelRc, SharedString, VecModel};
 use std::rc::Rc;
 use xp_client::config::ClientIngressMode;
 use xp_client::routing::RoutingMode;
@@ -412,7 +412,23 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
             listening_addr: entry.listening_addr.clone().into(),
         })
         .collect();
-    win.set_local_inbounds(ModelRc::from(Rc::new(VecModel::from(local_inbound_items))));
+    let local_inbounds_model = win.get_local_inbounds();
+    if let Some(model) = local_inbounds_model
+        .as_any()
+        .downcast_ref::<VecModel<LocalInboundItem>>()
+    {
+        if model.row_count() == local_inbound_items.len() {
+            for (index, item) in local_inbound_items.into_iter().enumerate() {
+                if model.row_data(index).as_ref() != Some(&item) {
+                    model.set_row_data(index, item);
+                }
+            }
+        } else {
+            model.set_vec(local_inbound_items);
+        }
+    } else {
+        win.set_local_inbounds(ModelRc::from(Rc::new(VecModel::from(local_inbound_items))));
+    }
     win.set_allow_lan(view.allow_lan);
     let editing_key = win.get_local_inbound_editing_key();
     if !editing_key.is_empty()
@@ -440,13 +456,11 @@ fn apply_settings_state(win: &MainWindow, view: &SessionView, state: &mut UiFilt
         state.initialized_disallowed_draft = true;
         win.set_disallowed_apps_draft(view.disallowed_apps.join(", ").into());
     }
-    win.set_mixed_listen(view.mixed_listen.to_string().into());
     let mixed_bind = if view.allow_lan {
         format!("0.0.0.0:{}", view.mixed_listen.port())
     } else {
         view.mixed_listen.to_string()
     };
-    win.set_mixed_listen_bind(mixed_bind.clone().into());
     win.set_mixed_listen_port_text(view.mixed_listen.port().to_string().into());
     let (mixed_status, mixed_tone) = if view.connecting {
         ("连接中".to_owned(), "warn")

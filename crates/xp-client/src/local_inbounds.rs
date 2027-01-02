@@ -187,7 +187,11 @@ pub fn allow_lan(config: &ClientConfig) -> bool {
 /// Actual bind address of the system proxy inbound port.
 pub fn mixed_listen_bind_addr(config: &ClientConfig) -> SocketAddr {
     match config.ingress.as_ref() {
-        Some(ingress) => bind_addr(ingress.mixed_listen.port(), ingress.allow_lan),
+        Some(ingress) if ingress.allow_lan => SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ingress.mixed_listen.port(),
+        ),
+        Some(ingress) => ingress.mixed_listen,
         None => SocketAddr::from((Ipv4Addr::LOCALHOST, 7890)),
     }
 }
@@ -203,10 +207,10 @@ pub fn allocate_mixed_listen_port(config: &ClientConfig) -> Result<u16> {
             }
         }
     }
-    let bind_ip = if allow_lan(config) {
-        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
-    } else {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    let bind_ip = match config.ingress.as_ref() {
+        Some(ingress) if ingress.allow_lan => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        Some(ingress) => ingress.mixed_listen.ip(),
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
     };
     for _ in 0..128 {
         let listener = bind_listener(SocketAddr::new(bind_ip, 0))?;
@@ -228,37 +232,52 @@ pub fn validate_mixed_listen_port(
     check_bind: bool,
 ) -> Result<()> {
     anyhow::ensure!(port != 0, "system proxy port is 0");
-    if let Some(ingress) = config.ingress.as_ref() {
-        for entry in &ingress.local_inbounds {
-            anyhow::ensure!(
-                entry.port != Some(port),
-                "port {port} conflicts with entry '{}'",
-                entry.key()
-            );
+    let bind_ip = match config.ingress.as_ref() {
+        Some(ingress) => {
+            for entry in &ingress.local_inbounds {
+                anyhow::ensure!(
+                    entry.port != Some(port),
+                    "port {port} conflicts with entry '{}'",
+                    entry.key()
+                );
+            }
+            if ingress.allow_lan {
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            } else {
+                ingress.mixed_listen.ip()
+            }
         }
-        if check_bind {
-            let addr = bind_addr(port, ingress.allow_lan);
-            bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
-        }
+        None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+    };
+    if check_bind {
+        let addr = SocketAddr::new(bind_ip, port);
+        bind_listener(addr).with_context(|| format!("port {port} is unavailable on {addr}"))?;
     }
     Ok(())
 }
 
 /// Binds a TCP listener while rejecting an active listener on the same port.
 ///
-/// Unix listeners enable `SO_REUSEADDR` from the first bind so a later rebind can reuse
-/// sockets left in `TIME_WAIT`; an explicit probe still rejects a live listener.
+/// The first bind attempts without address reuse so an active listener always fails closed;
+/// after a conflict-free bind, Unix listeners enable reuse before listening so future restarts
+/// can reuse `TIME_WAIT` sockets. If an older listener left a non-reusable `TIME_WAIT` socket
+/// and a probe confirms no live listener, a second bind with `SO_REUSEADDR` is attempted.
 pub fn bind_listener(addr: SocketAddr) -> Result<std::net::TcpListener> {
-    #[cfg(unix)]
-    {
-        if addr.port() != 0 && port_has_listener(addr.port(), addr.ip().is_unspecified()) {
-            anyhow::bail!("bind local inbound {addr}: address already in use");
+    match bind_with_reuse(addr, false) {
+        Ok(listener) => Ok(listener),
+        Err(first) if first.kind() == io::ErrorKind::AddrInUse && addr.port() != 0 => {
+            #[cfg(unix)]
+            {
+                if port_has_listener(addr) {
+                    anyhow::bail!("bind local inbound {addr}: address already in use");
+                }
+                if let Ok(listener) = bind_with_reuse(addr, true) {
+                    return Ok(listener);
+                }
+            }
+            Err(first).with_context(|| format!("bind local inbound {addr}"))
         }
-        bind_with_reuse(addr, true).with_context(|| format!("bind local inbound {addr}"))
-    }
-    #[cfg(not(unix))]
-    {
-        bind_with_reuse(addr, false).with_context(|| format!("bind local inbound {addr}"))
+        Err(error) => Err(error).with_context(|| format!("bind local inbound {addr}")),
     }
 }
 
@@ -270,28 +289,43 @@ fn bind_with_reuse(addr: SocketAddr, reuse: bool) -> io::Result<std::net::TcpLis
     )?;
     socket.set_reuse_address(reuse)?;
     socket.bind(&addr.into())?;
+    // Enable address reuse after a conflict-free bind so accepted connections inherit it and
+    // later restarts can reuse TIME_WAIT sockets without probing before claiming the port.
+    #[cfg(unix)]
+    if !reuse {
+        socket.set_reuse_address(true)?;
+    }
     socket.listen(1024)?;
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
 
 #[cfg(unix)]
-fn port_has_listener(port: u16, allow_lan: bool) -> bool {
-    let mut addresses = vec![Ipv4Addr::LOCALHOST];
-    if allow_lan {
-        addresses.extend(local_ipv4_addresses());
+fn port_has_listener(addr: SocketAddr) -> bool {
+    let mut addresses = Vec::new();
+    if addr.ip().is_unspecified() {
+        if addr.is_ipv4() {
+            addresses.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            addresses.extend(local_ipv4_addresses().into_iter().map(IpAddr::V4));
+        } else {
+            addresses.push(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+        }
+    } else {
+        addresses.push(addr.ip());
     }
     addresses.sort();
     addresses.dedup();
     for ip in addresses {
-        let addr = SocketAddr::new(IpAddr::V4(ip), port);
-        match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)) {
+        let probe = SocketAddr::new(ip, addr.port());
+        match std::net::TcpStream::connect_timeout(&probe, Duration::from_millis(120)) {
             Ok(_) => return true,
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::ConnectionRefused | io::ErrorKind::AddrNotAvailable
                 ) => {}
+            // Ambiguous probe failures stay fail-closed; this fallback only runs after a
+            // conflict-free bind failed, so a false positive rejects a legacy TIME_WAIT port.
             Err(_) => return true,
         }
     }
@@ -323,14 +357,11 @@ fn local_ipv4_addresses() -> Vec<Ipv4Addr> {
 }
 
 /// Picks an OS-assigned port that is not reserved by the system proxy port or another entry.
-pub fn allocate_port(config: &ClientConfig, ignore_key: Option<&str>) -> Result<u16> {
+pub fn allocate_port(config: &ClientConfig) -> Result<u16> {
     let mut reserved = BTreeSet::new();
     if let Some(ingress) = config.ingress.as_ref() {
         reserved.insert(ingress.mixed_listen.port());
         for entry in &ingress.local_inbounds {
-            if ignore_key.is_some_and(|key| entry.key() == key) {
-                continue;
-            }
             if let Some(port) = entry.port {
                 reserved.insert(port);
             }
@@ -603,13 +634,98 @@ mod tests {
                 enabled: false,
                 port: Some(40001),
             });
-        let port = allocate_port(&cfg, None).expect("allocate");
+        let port = allocate_port(&cfg).expect("allocate");
         assert_ne!(port, 40000);
         assert_ne!(port, 40001);
         let err = validate_port(&cfg, "other", 40000, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
         let err = validate_port(&cfg, "other", 40001, false).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
+    }
+
+    #[test]
+    fn mixed_listen_bind_preserves_ipv6_loopback_and_normalizes_lan() {
+        let mut cfg = config();
+        {
+            let ingress = cfg.ingress.as_mut().unwrap();
+            ingress.allow_lan = false;
+            ingress.mixed_listen = "[::1]:45670".parse().unwrap();
+        }
+        assert_eq!(
+            mixed_listen_bind_addr(&cfg),
+            "[::1]:45670".parse::<SocketAddr>().unwrap()
+        );
+        cfg.ingress.as_mut().unwrap().allow_lan = true;
+        assert_eq!(
+            mixed_listen_bind_addr(&cfg),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 45670)
+        );
+    }
+
+    #[test]
+    fn validate_mixed_listen_port_checks_bind_without_ingress() {
+        let mut cfg = config();
+        cfg.ingress = None;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied");
+        let port = listener.local_addr().expect("occupied addr").port();
+        let err = validate_mixed_listen_port(&cfg, port, true).expect_err("occupied port");
+        assert!(format!("{err:#}").contains("unavailable"), "{err:#}");
+        drop(listener);
+        validate_mixed_listen_port(&cfg, port, true).expect("released port");
+    }
+
+    #[tokio::test]
+    async fn local_inbound_proxy_alias_pools_selected_endpoint_in_direct_mode() {
+        let mut cfg = config();
+        cfg.endpoints = vec![endpoint("ep-a", "us3-a", ss(), None)];
+        cfg.selected = "ep-a".into();
+        cfg.routing.mode = crate::routing::RoutingMode::Direct;
+        cfg.routing.proxy_groups = vec![group("🛬 proxy", &["PROXY"], false)];
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::LandingGroup {
+                    name: "🛬 proxy".into(),
+                },
+                enabled: true,
+                port: Some(45671),
+            });
+        let snapshot =
+            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+                .await
+                .expect("snapshot");
+        assert!(
+            snapshot.pools.contains_key("ep-a"),
+            "local inbound PROXY alias must pool the selected endpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn local_inbound_explicit_endpoint_is_strictly_required_in_direct_mode() {
+        let mut cfg = config();
+        cfg.endpoints = vec![endpoint("ep-a", "us3-a", ss(), None)];
+        cfg.selected = "ep-a".into();
+        cfg.routing.mode = crate::routing::RoutingMode::Direct;
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "ep-missing".into(),
+                    name: "missing".into(),
+                },
+                enabled: true,
+                port: Some(45672),
+            });
+        let err =
+            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+                .await
+                .err()
+                .expect("missing explicit local inbound endpoint must fail");
+        assert!(format!("{err:#}").contains("ep-missing"), "{err:#}");
     }
 
     #[cfg(unix)]

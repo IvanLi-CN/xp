@@ -4,7 +4,10 @@
 //! SS2022 upstream + HTTP origin. Proves that `allow_lan` controls both listener families
 //! together, survives persistence, and actually admits LAN peers only while enabled.
 
-use crate::config::{ClientIngressMode, Endpoint, ServerConfig, TransportConfig};
+use super::e2e_client_tests::{
+    scratch_dir, spawn_echo_http_origin, spawn_ss2022_server, ss_endpoint_named,
+};
+use crate::config::ClientIngressMode;
 use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
 use crate::policy_groups::{GroupType, ProxyGroup};
 use crate::profile::ResourceProfile;
@@ -12,30 +15,9 @@ use crate::routing::RoutingMode;
 use crate::session::ClientSession;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use xp_proxy_core::ss2022::{
-    ReplayCache, ServerConfig as SsServerConfig, ServerUser, SsAddress, accept_tcp, decode_psk_b64,
-};
-
-const SERVER_PSK_B64: &str = "AQEBAQEBAQEBAQEBAQEBAQ==";
-const USER_PSK_B64: &str = "AgICAgICAgICAgICAgICAg==";
-
-fn scratch_dir(tag: &str) -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "xp-client-lan-e2e-{tag}-{}-{n}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
-}
+use tokio::net::TcpStream;
 
 fn pick_free_ports<const N: usize>() -> [u16; N] {
     let mut ports = Vec::with_capacity(N);
@@ -112,87 +94,6 @@ fn landing_group(name: &str, proxies: &[&str]) -> ProxyGroup {
     }
 }
 
-fn ss_endpoint(id: &str, name: &str, addr: SocketAddr) -> Endpoint {
-    Endpoint {
-        id: id.to_owned(),
-        name: name.to_owned(),
-        node_id: None,
-        node_name: None,
-        region: None,
-        server: ServerConfig {
-            dialer_proxy: None,
-            address: addr.to_string(),
-            transport: TransportConfig::Ss2022 {
-                server_psk: SERVER_PSK_B64.to_owned(),
-                user_psk: USER_PSK_B64.to_owned(),
-            },
-        },
-    }
-}
-
-async fn spawn_ss2022_server(
-    direct_origin: SocketAddr,
-) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ss");
-    let addr = listener.local_addr().expect("ss addr");
-    let cfg = Arc::new(SsServerConfig {
-        server_psk: decode_psk_b64(SERVER_PSK_B64).expect("server psk"),
-        users: vec![ServerUser {
-            user_id: "u-e2e".to_owned(),
-            psk: decode_psk_b64(USER_PSK_B64).expect("user psk"),
-        }],
-    });
-    let replay = Arc::new(ReplayCache::new(64, Duration::from_secs(60)));
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
-            };
-            let cfg = Arc::clone(&cfg);
-            let replay = Arc::clone(&replay);
-            tokio::spawn(async move {
-                let Ok(mut session) = accept_tcp(stream, &cfg, &replay).await else {
-                    return;
-                };
-                if let SsAddress::Domain(host, _) = session.target().clone()
-                    && host == "proxied.example"
-                    && let Ok(mut upstream) = TcpStream::connect(direct_origin).await
-                {
-                    let _ = tokio::io::copy_bidirectional(&mut session, &mut upstream).await;
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
-async fn spawn_echo_http_origin() -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind origin");
-    let addr = listener.local_addr().expect("origin addr");
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            tokio::spawn(async move {
-                let mut buf = [0u8; 512];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                if n > 0 {
-                    let body = b"origin-ok";
-                    let resp = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.write_all(body).await;
-                    let _ = stream.shutdown().await;
-                }
-            });
-        }
-    });
-    (addr, task)
-}
-
 async fn proxied_get(addr: SocketAddr, origin_port: u16) -> io::Result<String> {
     let mut stream = TcpStream::connect(addr).await?;
     let req = format!(
@@ -254,15 +155,14 @@ async fn assert_lan_blocked(addr: SocketAddr) {
 
 #[tokio::test]
 async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
-    let Some(lan_ip) = local_lan_ipv4() else {
-        eprintln!("skipping LAN sharing E2E: no private LAN IPv4 address available");
-        return;
-    };
+    let lan_ip = local_lan_ipv4().expect(
+        "LAN sharing E2E requires a private LAN IPv4 address; set XP_E2E_LAN_IP if unavailable",
+    );
     println!("LAN sharing E2E using LAN peer address {lan_ip}");
 
     let dir = scratch_dir("global-lan");
     let (origin_addr, origin_task) = spawn_echo_http_origin().await;
-    let (ss_addr, ss_task) = spawn_ss2022_server(origin_addr).await;
+    let (ss_addr, ss_task) = spawn_ss2022_server(Some(origin_addr)).await;
     let [sys_port, port_a, port_b, port_c] = pick_free_ports::<4>();
     let origin_port = origin_addr.port();
 
@@ -270,8 +170,8 @@ async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
     let session = ClientSession::load_or_init(path.clone(), ResourceProfile::Soft).unwrap();
     let mut cfg = session.config().clone();
     cfg.endpoints = vec![
-        ss_endpoint("ep-e2e-a", "Local-A", ss_addr),
-        ss_endpoint("ep-e2e-b", "Local-B", ss_addr),
+        ss_endpoint_named("ep-e2e-a", "Local-A", ss_addr),
+        ss_endpoint_named("ep-e2e-b", "Local-B", ss_addr),
     ];
     cfg.selected = "ep-e2e-a".to_owned();
     cfg.routing.mode = RoutingMode::Rule;

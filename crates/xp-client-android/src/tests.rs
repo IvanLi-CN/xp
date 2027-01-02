@@ -166,6 +166,8 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
     hooks.on_recover_host_state().unwrap();
     hooks.on_disallowed_apps_changed(false).unwrap();
     hooks.on_disallowed_apps_changed(true).unwrap();
+    assert!(hooks.reloads_connected_ingress());
+    hooks.on_ingress_config_changed().unwrap();
     hooks
         .on_copy_text("export ALL_PROXY=socks5://127.0.0.1:7890")
         .unwrap();
@@ -177,6 +179,7 @@ fn android_hooks_delegate_toggle_recover_reload_and_copy() {
             "start",
             "stop",
             "start",
+            "reload",
             "reload",
             "copy:export ALL_PROXY=socks5://127.0.0.1:7890",
         ]

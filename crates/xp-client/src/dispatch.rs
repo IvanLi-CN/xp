@@ -146,15 +146,7 @@ impl RoutingSnapshot {
 
     /// Resolves a listener-bound policy target directly, bypassing routing rules and mode.
     pub fn decide_pinned(&self, target: &PolicyTarget) -> RouteDecision {
-        let mut decision = self.rules.resolve_with_chain(target);
-        if decision.target == ResolvedTarget::Proxy {
-            decision.target = self
-                .selected_endpoint
-                .clone()
-                .map(ResolvedTarget::Endpoint)
-                .unwrap_or(ResolvedTarget::Proxy);
-        }
-        decision
+        self.resolve_policy_decision(target)
     }
 
     /// Evaluates rules with controlled lazy DNS resolution for non-`no-resolve` IP/GEOIP rules.

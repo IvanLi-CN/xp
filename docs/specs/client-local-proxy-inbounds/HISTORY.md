@@ -19,6 +19,8 @@
   与全部本地入站端口，不再保留系统代理或本地入站卡片内的重复开关。
 - 2027-01-01：补充全局 LAN Sharing 端到端网络验证，覆盖系统代理与 Access Point/落地组
   本地入站入口的真实监听与代理转发；修复未选中入口缺少传输池导致 403 的问题。
+- 2027-01-02：按评审修复 Android 连接态配置切换、未变更/非法端口断开、设置行焦点保持、IPv6
+  回环绑定、传输池覆盖、TUN 绑定错误传播与测试/文档一致性问题。
 
 ## Replacements / Background
 
@@ -34,7 +36,8 @@
 ## Related Changes
 
 - 2027-01-01：实现逐 Entry 本地混合代理入站端口、端口分配/校验、LAN Sharing、运行时状态与
-  两行紧凑设置页交互；已生成 headless Slint 渲染快照供审查。
+  两行紧凑设置页交互；已生成并随规范提交 headless Slint 渲染快照（`assets/settings-light.png`
+  与 `assets/settings-dark.png`）供审查。
 
 ## References
 

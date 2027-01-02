@@ -1,6 +1,6 @@
 //! macOS desktop client binary (`XP.app`) embedding `ClientSession` and Slint UI (ADR 0056).
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
 use slint::{CloseRequestResponse, ComponentHandle};
 use std::net::{IpAddr, SocketAddr};
@@ -200,9 +200,12 @@ impl PlatformHooks for MacosHostHooks {
                 session.attach_packet_io(utun_io)?;
                 // Keep the local mixed proxy listening (without enabling system proxy) so
                 // existing proxy-aware clients do not hit ECONNREFUSED in TUN mode.
-                if let Ok(listener) = std::net::TcpListener::bind(session.mixed_bind_addr()) {
-                    let _ = session.attach_local_proxy(listener);
-                }
+                let bind_addr = session.mixed_bind_addr();
+                let listener = std::net::TcpListener::bind(bind_addr)
+                    .with_context(|| format!("bind TUN local proxy {bind_addr}"))?;
+                session
+                    .attach_local_proxy(listener)
+                    .context("attach TUN local proxy")?;
                 xp_client::client_log::info(format!(
                     "connected mode=tun utun={utun_name} uplink={uplink_iface} mtu={mtu}"
                 ));

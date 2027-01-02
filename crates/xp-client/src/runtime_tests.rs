@@ -181,14 +181,27 @@ fn local_inbound_entry(id: &str, name: &str, port: u16, enabled: bool) -> LocalI
     }
 }
 
+fn pick_fixed_port(bind_addr: &str) -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    // Stay below the OS ephemeral range so proxy dials cannot grab the chosen port.
+    for _ in 0..1000 {
+        let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
+        let port = 31000 + offset;
+        if let Ok(listener) = std::net::TcpListener::bind((bind_addr, port))
+            && listener.local_addr().is_ok_and(|addr| addr.port() == port)
+        {
+            return port;
+        }
+    }
+    panic!("no free port in 31000..32000 on {bind_addr}");
+}
+
 async fn free_loopback_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind temp port");
-    listener.local_addr().expect("temp addr").port()
+    pick_fixed_port("127.0.0.1")
 }
 
 async fn free_wildcard_port() -> u16 {
-    let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind temp wildcard port");
-    listener.local_addr().expect("temp addr").port()
+    pick_fixed_port("0.0.0.0")
 }
 
 fn landing_group(name: &str, proxies: &[&str]) -> crate::policy_groups::ProxyGroup {

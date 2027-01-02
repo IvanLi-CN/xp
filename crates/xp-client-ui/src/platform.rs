@@ -71,6 +71,17 @@ pub trait PlatformHooks: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Whether the host owns the connected tunnel lifecycle and must reload after an ingress
+    /// config change (for example Android `VpnService`).
+    fn reloads_connected_ingress(&self) -> bool {
+        false
+    }
+
+    /// Reloads the host-managed connected tunnel after an ingress config change.
+    fn on_ingress_config_changed(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Called when the user requests stale-state recovery from the home banner.
     fn on_recover_host_state(&self) -> anyhow::Result<()> {
         Ok(())

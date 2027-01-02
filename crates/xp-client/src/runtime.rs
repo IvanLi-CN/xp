@@ -145,19 +145,11 @@ impl ClientRuntime {
             }
             None => (None, None),
         };
-        let local_inbound_context = LocalProxyContext {
-            dispatcher: Arc::clone(&dispatcher),
-            resolver: Arc::clone(&resolver),
-            metrics: Arc::clone(&metrics),
-            vlan_cidrs: Arc::clone(&vlan_priority_cidrs),
-            vlan_dialer: Arc::clone(&vlan_dialer),
-        };
-        let local_inbounds = spawn_local_inbounds(config, &local_inbound_context).await;
         let health_task = tokio::spawn(crate::health::run(
             Arc::clone(&dispatcher),
             Arc::clone(&resolver),
         ));
-        Ok(Self {
+        let runtime = Self {
             profile: options.profile,
             generation: AtomicU64::new(1),
             next_prepared: AtomicU64::new(2),
@@ -171,12 +163,14 @@ impl ClientRuntime {
             health_task: Mutex::new(Some(health_task)),
             local_proxy: Mutex::new(local_proxy),
             local_proxy_addr: Mutex::new(local_proxy_addr),
-            local_inbounds: Mutex::new(local_inbounds),
+            local_inbounds: Mutex::new(BTreeMap::new()),
             local_inbound_reconcile: tokio::sync::Mutex::new(()),
             vlan_priority_cidrs,
             vlan_dialer,
             tun_task: Mutex::new(None),
-        })
+        };
+        runtime.reconcile_local_inbounds(config).await;
+        Ok(runtime)
     }
 
     pub fn local_proxy_addr(&self) -> Option<SocketAddr> {
@@ -215,7 +209,7 @@ impl ClientRuntime {
         if let Some(prev) = self.local_proxy.lock().expect("local proxy").take() {
             tokio::spawn(prev.shutdown());
         }
-        let handle = local_proxy::spawn_with_listener_and_vlan_dialer_and_lan(
+        let handle = local_proxy::spawn_with_listener_and_lan(
             listener,
             allow_lan,
             Arc::clone(&self.dispatcher),
@@ -536,31 +530,6 @@ fn desired_local_inbounds(config: &ClientConfig) -> BTreeMap<String, DesiredInbo
             ))
         })
         .collect()
-}
-
-async fn spawn_local_inbounds(
-    config: &ClientConfig,
-    context: &LocalProxyContext,
-) -> BTreeMap<String, InboundSlot> {
-    let mut slots = BTreeMap::new();
-    for (key, want) in desired_local_inbounds(config) {
-        let state = spawn_local_inbound(
-            want.listen,
-            want.allow_lan,
-            want.target.clone(),
-            context.clone(),
-        )
-        .await;
-        slots.insert(
-            key,
-            InboundSlot {
-                listen: want.listen,
-                target: want.target,
-                state,
-            },
-        );
-    }
-    slots
 }
 
 async fn spawn_local_inbound(

@@ -102,26 +102,6 @@ pub async fn spawn_with_vlan_cidrs(
     metrics: Arc<Metrics>,
     vlan_cidrs: VlanPriorityCidrs,
 ) -> Result<LocalProxyHandle> {
-    spawn_with_vlan_dialer(
-        listen,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        empty_vlan_dialer_slot(),
-    )
-    .await
-}
-
-/// Binds a loopback-only mixed proxy listener with priority CIDRs and optional TCP dialer.
-pub async fn spawn_with_vlan_dialer(
-    listen: SocketAddr,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
-) -> Result<LocalProxyHandle> {
     spawn_mixed_proxy(
         listen,
         false,
@@ -129,7 +109,7 @@ pub async fn spawn_with_vlan_dialer(
         resolver,
         metrics,
         vlan_cidrs,
-        vlan_dialer,
+        empty_vlan_dialer_slot(),
     )
     .await
 }
@@ -225,82 +205,8 @@ pub async fn spawn_local_inbound(
     ))
 }
 
-/// Adopts an already-bound loopback-only listener and spawns its accept loop.
-pub fn spawn_with_listener(
-    std_listener: std::net::TcpListener,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-) -> Result<LocalProxyHandle> {
-    spawn_with_listener_and_vlan_cidrs(
-        std_listener,
-        dispatcher,
-        resolver,
-        metrics,
-        empty_vlan_priority_cidrs(),
-    )
-}
-
-/// Adopts an already-bound loopback-only listener sharing live Virtual LAN priority CIDRs.
-pub fn spawn_with_listener_and_vlan_cidrs(
-    std_listener: std::net::TcpListener,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-) -> Result<LocalProxyHandle> {
-    spawn_with_listener_and_vlan_dialer(
-        std_listener,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        empty_vlan_dialer_slot(),
-    )
-}
-
-/// Adopts an already-bound loopback-only listener with priority CIDRs and optional TCP dialer.
-pub fn spawn_with_listener_and_vlan_dialer(
-    std_listener: std::net::TcpListener,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
-) -> Result<LocalProxyHandle> {
-    spawn_listener_with_vlan_dialer(
-        std_listener,
-        false,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        vlan_dialer,
-    )
-}
-
 /// Adopts a loopback or LAN-shared system proxy listener.
-pub fn spawn_with_listener_and_vlan_dialer_and_lan(
-    std_listener: std::net::TcpListener,
-    allow_lan: bool,
-    dispatcher: Arc<Dispatcher>,
-    resolver: Arc<Resolver>,
-    metrics: Arc<Metrics>,
-    vlan_cidrs: VlanPriorityCidrs,
-    vlan_dialer: VlanDialerSlot,
-) -> Result<LocalProxyHandle> {
-    spawn_listener_with_vlan_dialer(
-        std_listener,
-        allow_lan,
-        dispatcher,
-        resolver,
-        metrics,
-        vlan_cidrs,
-        vlan_dialer,
-    )
-}
-
-fn spawn_listener_with_vlan_dialer(
+pub fn spawn_with_listener_and_lan(
     std_listener: std::net::TcpListener,
     allow_lan: bool,
     dispatcher: Arc<Dispatcher>,
@@ -399,6 +305,8 @@ fn is_lan_peer(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
             let octets = v4.octets();
+            // CGNAT peers are accepted by the documented LAN-sharing policy; public ranges
+            // are rejected before the proxy handshake.
             let cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
             v4.is_loopback() || v4.is_private() || v4.is_link_local() || cgnat
         }

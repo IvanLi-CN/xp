@@ -4,7 +4,7 @@
 
 ## Current Status
 
-- Implementation: 代码、单元测试与端到端网络验证完成；真实窗口视觉证据待捕获
+- Implementation: 代码、单元测试与端到端网络验证完成；light/dark headless Slint 设置页渲染快照已随规范提交，真实窗口视觉证据待捕获
 - Lifecycle: active
 - Catalog note: local ports + UI
 
@@ -19,13 +19,16 @@
     未选中的 Access Point 与落地组也能经固定入口转发。
   - `REQ-CLPI-002`：`session.rs` 首次启用时通过 `local_inbounds::allocate_port` 自动分配端口并持久化；
     停用保留端口；重启按配置恢复。已保存端口被占用时由 `bind_listener` 拒绝，运行时记录逐 Entry
-    错误，不静默改绑。
+    错误，不静默改绑；Unix 下先以关闭地址复用方式绑定，仅在连接探测确认无监听者时允许复用
+    `TIME_WAIT` 端口。
   - `REQ-CLPI-003` / `REQ-CLPI-004`：端口编辑和随机操作经 `validate_port` / `allocate_port` 校验；
     非法、冲突或占用输入返回错误并保留旧配置；随机结果写入配置并立即生效，之后仍可编辑。
   - `REQ-CLPI-005`：全局配置字段 `ingress.allow_lan` 默认关闭，统一控制系统代理与全部本地入站。
-    关闭时全部绑定回环地址；开启时全部绑定 `0.0.0.0`，并在 `local_proxy.rs` 接受连接时只放行
-    loopback、RFC1918、link-local、CGNAT 与 IPv6 ULA/link-local 对端，公网对端在握手前丢弃；
-    切换开关会重绑系统代理与全部已启用 Entry；不新增认证，界面顶部显示唯一全局开关和无认证提示。
+    关闭时系统代理保留配置的回环 IP（默认 `127.0.0.1`，允许 IPv6 `[::1]`），本地入站绑定回环
+    地址；开启时全部绑定 `0.0.0.0`，并在 `local_proxy.rs` 接受连接时只放行 loopback、RFC1918、
+    link-local、CGNAT 与 IPv6 ULA/link-local 对端，公网对端在握手前丢弃；切换开关会重绑系统代理
+    与全部已启用 Entry；不新增认证，界面顶部显示唯一全局开关和无认证提示。Android `VpnService`
+    的 loopback HTTP 代理固定绑定 `127.0.0.1`，不随全局开关开放。
   - `REQ-CLPI-006`：`dispatch.rs::RoutingSnapshot::decide_pinned` 直接解析 Entry 绑定的
     `PolicyTarget`，绕过全局路由规则和模式；`local_proxy.rs` 为每个 Entry 端口固定该目标，
     保留原始主机名并 fail-closed，不回落 DIRECT 或全局规则。监听器可同时接受多个程序连接。
@@ -38,22 +41,25 @@
     管理、协议扩展或按程序自动匹配。
   - `REQ-CLPI-009` / `REQ-CLPI-010`：系统代理入站端口使用 `ingress.mixed_listen`，由
     `session_system_proxy.rs` 提供端口编辑与随机；`local_inbounds.rs` 校验与本地入站端口冲突并
-    分配可用端口；`local_proxy.rs` 支持回环或 IPv4 通配监听并沿用局域网对端过滤；连接中切换会
-    断开并按新配置重连，系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机与状态，
-    局域网共享仅由顶部全局卡片控制。
+    分配可用端口；`local_proxy.rs` 支持回环或 IPv4 通配监听并沿用局域网对端过滤。连接中修改会
+    先校验：未变更或非法输入直接返回且不断开；桌面端断开并按新配置重连，Android 通过 host
+    reload 保留 `VpnService`。系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机
+    与状态，局域网共享仅由顶部全局卡片控制。
 - Verification commands:
   - `cargo fmt --all -- --check`
-  - `cargo clippy -p xp-client -p xp-client-ui --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（346 passed）
+  - `cargo clippy -p xp-client -p xp-client-ui -p xp-client-macos --all-targets -- -D warnings`
+  - `cargo clippy -p xp-client-android --all-targets -- -D warnings`
+  - `cargo test -p xp-client`（352 passed）
   - 端到端：`cargo test -p xp-client global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds`
   - `cargo test -p xp-client-ui`（7 passed）
+  - `cargo test -p xp-client-android`（13 passed）
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
-  - `spec_contract_check.ts --path docs/specs/client-local-proxy-inbounds/SPEC.md`
 - Visual evidence:
-  - 已提供 light/dark 两套 headless Slint 设置页渲染快照（`render_local_inbound_settings_snapshot`）
-    供设计审查；该快照是组件级渲染，不是 WindowServer 真实窗口证据。真实应用窗口捕获仍需主人
-    逐次确认 `target_program` 与范围。
+  - [light 快照](./assets/settings-light.png) / [dark 快照](./assets/settings-dark.png) 由
+    `cargo run -p xp-client-ui --example render_settings_snapshot -- <output.png> light|dark`
+    生成；这是 396x668 的组件级 headless Slint 渲染，不是 WindowServer 真实窗口证据。真实应用窗口
+    捕获仍需主人逐次确认 `target_program` 与范围。
 - Rollout facts:
   - 配置字段 `ingress.local_inbounds` 默认空列表并在为空时省略序列化；`ingress.allow_lan` 默认
     `false` 并在为 `false` 时省略序列化；旧配置中的逐 Entry `allow_lan` 字段不再使用。
@@ -63,14 +69,17 @@
     `dialer_proxy.is_none()` 的 endpoint。
   - 本地入站端口与系统代理 `ingress.mixed_listen` 端口独立；两者同时监听，端口分配与校验
     互相避让。
-  - `bind_listener` 关闭地址复用检测占用；Unix 下仅在连接探测确认无监听者时允许复用
-    `TIME_WAIT` 端口，避免重启恢复失败。
+  - `bind_listener` 先以关闭地址复用方式绑定以原子拒绝占用；Unix 下成功后在监听前开启复用，
+    使后续重启可复用 `TIME_WAIT` 端口；仅对旧版本遗留的无复用 `TIME_WAIT` 端口在连接探测确认
+    无监听者时回退到带复用绑定。
   - 全局 LAN Sharing 开启时系统代理与全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址
-    过滤保证不向公网提供代理服务；系统代理设置与终端代理命令仍使用 `127.0.0.1`；TUN 模式下
-    的兼容本地代理监听同样遵循该开关；未新增 IPv6 监听器。
+    过滤保证不向公网提供代理服务；系统代理设置与终端代理命令仍使用 `127.0.0.1`；桌面 TUN 模式
+    下的兼容本地代理监听同样遵循该开关；Android `VpnService` 的 loopback HTTP 代理固定使用
+    `127.0.0.1`；未新增 IPv6 监听器。
 - Remaining Gaps:
   - 真实应用窗口视觉证据待捕获；需要主人授权捕获目标程序与范围。
   - LAN Sharing 的 IPv6 监听地址未实现；当前只监听 IPv4 通配地址。
+  - Android `VpnService` 的 loopback HTTP 代理固定 `127.0.0.1`，不随全局 LAN Sharing 开放。
 
 ## Coverage / rollout summary
 
@@ -81,7 +90,8 @@
   SS2022 上游与 HTTP 源站，对系统代理 + 两个 Access Point + 一个落地组入口验证：全局开关
   关闭时全部仅回环监听且局域网地址连接被拒；开启后全部切换为 `0.0.0.0`、持久化
   `ingress.allow_lan`、局域网地址与回环地址均可完成真实代理请求；再次关闭后全部恢复回环监听。
-- light/dark headless Slint 设置页渲染快照已落盘；真实应用窗口视觉证据待主人授权捕获。
+- light/dark headless Slint 设置页渲染快照已随规范落盘（`assets/settings-light.png` /
+  `assets/settings-dark.png`）；真实应用窗口视觉证据待主人授权捕获。
 
 ## Related Changes
 
@@ -93,6 +103,8 @@
   同时控制系统代理与全部本地入站。
 - 2027-01-01：新增全局 LAN Sharing 端到端网络验证；修复未选中 Access Point/落地组入口因缺少
   传输池而返回 403 的问题。
+- 2027-01-02：按评审修复 Android 连接态配置切换、未变更/非法端口断开、设置行焦点保持、IPv6
+  回环绑定、传输池覆盖、TUN 绑定错误传播与测试/文档一致性问题。
 
 ## References
 
