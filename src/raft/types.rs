@@ -1,4 +1,6 @@
 use std::fmt;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Instant as StdInstant;
 
 use serde::{Deserialize, Serialize};
 
@@ -118,52 +120,79 @@ impl fmt::Display for MetricsRecvError {
 impl std::error::Error for MetricsRecvError {}
 
 #[derive(Clone)]
-enum MetricsReceiverInner {
-    Openraft(openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>),
-    #[cfg(test)]
-    Tokio(tokio::sync::watch::Receiver<RaftMetrics>),
+pub struct RaftMetricsReceiver {
+    inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
+    last_leader_contact_at: Arc<StdMutex<Option<StdInstant>>>,
 }
 
-/// Opaque adapter over OpenRaft's runtime-owned metrics receiver. The test-only variant lets
-/// facade mocks publish metrics without exposing the implementation choice in production APIs.
-#[derive(Clone)]
-pub struct RaftMetricsReceiver(MetricsReceiverInner);
-
 impl RaftMetricsReceiver {
+    fn new_openraft(
+        inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
+    ) -> Self {
+        let this = Self {
+            inner,
+            last_leader_contact_at: Arc::new(StdMutex::new(None)),
+        };
+        let _ = this.borrow();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut watcher = this.clone();
+            handle.spawn(async move { while watcher.changed().await.is_ok() {} });
+        }
+        this
+    }
+
     pub fn from_openraft(
         inner: openraft::type_config::alias::WatchReceiverOf<TypeConfig, RaftMetrics>,
     ) -> Self {
-        Self(MetricsReceiverInner::Openraft(inner))
+        Self::new_openraft(inner)
     }
 
     pub fn borrow(&self) -> tokio::sync::watch::Ref<'_, RaftMetrics> {
         use openraft::async_runtime::WatchReceiver as _;
-        match &self.0 {
-            MetricsReceiverInner::Openraft(rx) => rx.borrow_watched(),
-            #[cfg(test)]
-            MetricsReceiverInner::Tokio(rx) => rx.borrow(),
-        }
+        let tracker = self.last_leader_contact_at.clone();
+        let guard = self.inner.borrow_watched();
+        note_leader_metrics(&tracker, &guard);
+        guard
     }
 
     pub async fn changed(&mut self) -> Result<(), MetricsRecvError> {
         use openraft::async_runtime::WatchReceiver as _;
-        match &mut self.0 {
-            MetricsReceiverInner::Openraft(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
-            #[cfg(test)]
-            MetricsReceiverInner::Tokio(rx) => rx.changed().await.map_err(|_| MetricsRecvError),
-        }
+        let tracker = self.last_leader_contact_at.clone();
+        self.inner.changed().await.map_err(|_| MetricsRecvError)?;
+        let guard = self.inner.borrow_watched();
+        note_leader_metrics(&tracker, &guard);
+        Ok(())
+    }
+
+    pub fn last_leader_contact_at(&self) -> Option<StdInstant> {
+        *self
+            .last_leader_contact_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+fn note_leader_metrics(tracker: &Arc<StdMutex<Option<StdInstant>>>, metrics: &RaftMetrics) {
+    use openraft::Instant as _;
+    let now = StdInstant::now();
+    let mut last = tracker
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if metrics.state == openraft::ServerState::Leader {
+        *last = Some(now);
+        return;
+    }
+    let Some(contact) = metrics.last_leader_contact.as_ref() else {
+        return;
+    };
+    let contact_at = now.checked_sub(contact.elapsed()).unwrap_or(now);
+    if last.is_none_or(|previous| contact_at > previous) {
+        *last = Some(contact_at);
     }
 }
 
 impl From<openraft_rt_tokio::TokioWatchReceiver<RaftMetrics>> for RaftMetricsReceiver {
     fn from(rx: openraft_rt_tokio::TokioWatchReceiver<RaftMetrics>) -> Self {
-        Self(MetricsReceiverInner::Openraft(rx))
-    }
-}
-
-#[cfg(test)]
-impl From<tokio::sync::watch::Receiver<RaftMetrics>> for RaftMetricsReceiver {
-    fn from(rx: tokio::sync::watch::Receiver<RaftMetrics>) -> Self {
-        Self(MetricsReceiverInner::Tokio(rx))
+        Self::new_openraft(rx)
     }
 }

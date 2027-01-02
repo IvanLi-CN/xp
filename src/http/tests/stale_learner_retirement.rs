@@ -92,7 +92,7 @@ async fn signed_stale_learner_retirement_preview_is_zero_write_and_apply_is_exac
         )
         .unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> =
         Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     let app = build_app_with_cluster_store_and_raft(

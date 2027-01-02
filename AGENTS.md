@@ -47,9 +47,10 @@
   two stable `true` voters. Host-managed `/etc/xp/xp.env` regeneration preserves the entry;
   shipped Compose templates forward it defaulting to `true`.
 - `GET /api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
-  `leaderless_for_secs`; `xp-infra audit` fails a follower with empty `leader_api_base_url` after
-  300 seconds leaderless and fails local `last_log_index - last_applied > 1000` while keeping
-  `/api/health` readiness semantics unchanged.
+  `leaderless_for_secs` (null only for a leader; non-leaders report time since last leader
+  contact or process start, including stale committed leader votes); `xp-infra audit` fails a
+  follower at 300 seconds leaderless or stale leader contact and fails local apply-lag above 1000
+  entries while keeping `/api/health` readiness semantics unchanged.
 - Quota usage is sampled only from the selected Ingress Runtime's Traffic Source. A missing
   counter is never applied as a zero delta; cycle rollover and auto-unban continue while the
   source is unreadable; a membership's previous-cycle usage is zeroed at the boundary so it is

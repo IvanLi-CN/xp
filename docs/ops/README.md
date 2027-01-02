@@ -1225,10 +1225,12 @@ Optional Raft election knob:
     forward-only unless a verified backup restores under 0.9; take and verify a backup before
     upgrading.
   - `GET /api/cluster/info` additionally exposes `state`, `last_applied`, `last_log_index`, and
-    `leaderless_for_secs`. `xp-infra audit` fails `cluster_leader` when a follower has an empty
-    `leader_api_base_url` and `leaderless_for_secs` reaches 300 seconds (shorter startup
-    transients report `INFO cluster_leader_startup_transient`), and fails `cluster_applied` when
-    local `last_log_index - last_applied` exceeds 1000 entries.
+    `leaderless_for_secs` (null only for a leader; non-leaders report time since last accepted
+    leader contact or process start, including stale committed leader votes). `xp-infra audit`
+    fails `cluster_leader` when a follower's `leaderless_for_secs` reaches 300 seconds even if
+    `leader_api_base_url` still names the stale leader (shorter empty-URL startup transients
+    report `INFO cluster_leader_startup_transient`), and fails `cluster_applied` when local
+    `last_log_index - (last_applied or 0)` exceeds 1000 entries.
 
 Optional inbound IP geo knobs:
 

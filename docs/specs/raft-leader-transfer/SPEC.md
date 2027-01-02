@@ -120,12 +120,15 @@
 ### REQ-LEADER-HANDOFF-007
 
 - `GET /api/cluster/info` MUST expose the actual OpenRaft `state`, `last_applied` index,
-  `last_log_index`, and `leaderless_for_secs` (null while leader or while a leader is known;
-  otherwise elapsed seconds since last leader contact or process start).
-- `xp-infra audit` MUST fail `cluster_leader` for a follower with empty `leader_api_base_url` once
-  `leaderless_for_secs` reaches 300 seconds, while reporting shorter startup transients as
-  `INFO cluster_leader_startup_transient`. It MUST fail `cluster_applied` when local
-  `last_log_index - last_applied` exceeds 1000 entries.
+  `last_log_index`, and `leaderless_for_secs` (null only while leader; otherwise elapsed seconds
+  since last accepted leader contact, or since process start when no contact has ever been
+  observed, including while the local committed vote still names a stale leader).
+- `xp-infra audit` MUST fail `cluster_leader` for a follower once `leaderless_for_secs` reaches
+  300 seconds, even when `leader_api_base_url` still names the stale leader, while reporting a
+  shorter empty-URL startup transient as `INFO cluster_leader_startup_transient`. It MUST fail
+  `cluster_applied` when local `last_log_index - (last_applied or 0)` exceeds 1000 entries,
+  treating asymmetric null applied/log indices as transient unless the numeric log index proves
+  excess lag.
 - Additive fields absent from an older server MUST preserve the prior audit behavior; explicit
   malformed values MUST fail normalization.
 - The existing `cluster_role` and `cluster_sync` checks and `/api/health` readiness contract MUST

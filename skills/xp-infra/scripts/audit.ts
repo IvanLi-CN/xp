@@ -65,12 +65,11 @@ function clusterAppliedHealthy(
   lastLogIndex: number | null | undefined,
 ): boolean {
   if (lastApplied === undefined && lastLogIndex === undefined) return true;
-  if (lastApplied === null && lastLogIndex === null) return true;
+  if (lastLogIndex === undefined || lastLogIndex === null) return true;
+  if (lastApplied === undefined) return false;
+  const applied = lastApplied ?? 0;
   return (
-    typeof lastApplied === "number" &&
-    typeof lastLogIndex === "number" &&
-    lastApplied <= lastLogIndex &&
-    lastLogIndex - lastApplied <= CLUSTER_APPLIED_LAG_FAIL
+    applied <= lastLogIndex && lastLogIndex - applied <= CLUSTER_APPLIED_LAG_FAIL
   );
 }
 function jsonObject(text: string, name: string, required = false): ObjectValue {
@@ -149,8 +148,7 @@ export function normalizeBasic(text: string, now = Date.now()): Observation {
   const clusterLeader =
     clusterRole === "leader" ||
     (clusterRole === "follower" &&
-      (leaderApiBaseUrl !== "" ||
-        leaderlessForSecs === undefined ||
+      (leaderlessForSecs === undefined ||
         (typeof leaderlessForSecs === "number" &&
           leaderlessForSecs < CLUSTER_LEADERLESS_FAIL_SECS)));
   const clusterApplied = clusterAppliedHealthy(lastApplied, lastLogIndex);

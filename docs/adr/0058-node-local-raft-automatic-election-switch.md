@@ -45,8 +45,9 @@ healthy leader.
   chunked v1 snapshot and append wire through `openraft-legacy` and normalizes the legacy
   snapshot transfer id to the payload's derived `snapshot-{index}` identity.
 - `GET /api/cluster/info` exposes follower `state`, `last_applied`, `last_log_index`, and
-  `leaderless_for_secs`; `xp-infra audit` fails persistent leaderless followers and local apply
-  lag while preserving `cluster_role` and `cluster_sync`.
+  `leaderless_for_secs` (null only for a leader; stale committed leader votes still report contact
+  age); `xp-infra audit` fails persistent leaderless/stale-contact followers and local apply lag
+  while preserving `cluster_role` and `cluster_sync`.
 
 ## Considered Options
 
@@ -75,5 +76,6 @@ healthy leader.
   clusters remain available during a rolling upgrade, but term-inflation protection and prompt
   removed-leader transfer require every voter upgraded. OpenRaft 0.10 data is forward-only unless
   an operator verifies a backup restores under 0.9; take a verified backup before upgrading.
-- A follower that stays leaderless for 300 seconds or falls more than 1000 entries behind local
-  applied state now fails `xp-infra audit` instead of reporting a healthy cluster role.
+- A follower that stays leaderless or without fresh leader contact for 300 seconds, or falls more
+  than 1000 entries behind local applied state, now fails `xp-infra audit` instead of reporting a
+  healthy cluster role.

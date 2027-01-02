@@ -563,8 +563,8 @@ mod tests {
         },
         state::StoreInit,
     };
+    use openraft::async_runtime::Watch as _;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::watch;
     #[derive(Clone)]
     struct RecoveringRaft {
         inner: LocalRaft,
@@ -707,7 +707,7 @@ mod tests {
             .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let calls = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -792,7 +792,7 @@ mod tests {
         let mut metrics = openraft::RaftMetrics::new_initial(leader_id);
         metrics.state = openraft::ServerState::Leader;
         metrics.current_leader = Some(leader_id);
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let calls = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -880,7 +880,7 @@ mod tests {
             .unwrap(),
         ));
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let observed = Arc::new(AtomicUsize::new(0));
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
@@ -952,7 +952,7 @@ mod tests {
         metrics.state = openraft::ServerState::Leader;
         metrics.current_leader = Some(raft_id);
         insert_join_operation(&store, &metrics).await;
-        let (_tx, rx) = watch::channel(metrics);
+        let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
         let raft: Arc<dyn RaftFacade> = Arc::new(RecoveringRaft {
             inner: LocalRaft::new(store.clone(), rx),
             add_learner_calls: Arc::new(AtomicUsize::new(0)),

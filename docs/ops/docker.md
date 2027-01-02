@@ -67,11 +67,8 @@ xp-ops container run
   explicit empty or invalid values fail startup. Set `false` on a non-bootstrap voter to suppress
   automatic timeout elections while keeping at least two stable `XP_RAFT_ENABLE_ELECT=true` voters
   and keeping single-node bootstrap clusters enabled. Automatic timeout elections use OpenRaft
-  0.10 Pre-Vote over the signed `/raft/pre-vote` RPC, so a lagging or one-way-partitioned voter
-  cannot inflate its term and disrupt a healthy leader. Restarting the current leader with `false`
-  does not step it down: OpenRaft 0.10 `enable_leader_restore` starts a higher-term election for a
-  former leader independent of `enable_elect`; hand leadership to a stable
-  `XP_RAFT_ENABLE_ELECT=true` voter first (manual `xp-ops xp transfer-leader` still works).
+  0.10 Pre-Vote; see ADR 0058 and the optional Raft election knob in `docs/ops/README.md` for
+  Pre-Vote, `enable_leader_restore`, and handoff semantics.
 - When `XP_CLOUDFLARE_DDNS_ENABLED=true`, `xp-ops container run` writes the runtime DDNS token file before starting `xp` and injects the resolved `XP_CLOUDFLARE_DDNS_ZONE_ID`
 - Xray defaults to `GOMEMLIMIT=48MiB` and `GOGC=100`; cloudflared defaults to
   `GOMEMLIMIT=12MiB`, `GOGC=50`, and disabled management diagnostics. The image

@@ -476,6 +476,54 @@ describe("VER-FOUNDATION-XP-05 audit decisions and bootstrap selection", () => {
         withCluster({
           role: "follower",
           leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: 10,
+          last_log_index: 10,
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 301,
+          last_applied: 10,
+          last_log_index: 10,
+        }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: null,
+          last_log_index: 10,
+        }),
+      ).ok,
+    ).toBe(true);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
+          leaderless_for_secs: 30,
+          last_applied: null,
+          last_log_index: 2000,
+        }),
+      ).ok,
+    ).toBe(false);
+    expect(
+      auditDecisions(
+        p,
+        withCluster({
+          role: "follower",
+          leader_api_base_url: "https://leader.example.test",
           last_applied: 10,
           last_log_index: 2000,
         }),

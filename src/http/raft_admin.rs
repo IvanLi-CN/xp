@@ -15,7 +15,8 @@ pub(crate) struct ClusterInfoResponse {
 }
 
 pub(crate) fn build_cluster_info_response(state: &AppState) -> ClusterInfoResponse {
-    let metrics = raft_metrics(state);
+    let metrics_rx = state.raft.metrics();
+    let metrics = metrics_rx.borrow().clone();
     let leader_api_base_url = leader_api_base_url(&metrics).unwrap_or_default();
     let role = if is_leader(&metrics) {
         "leader"
@@ -29,18 +30,22 @@ pub(crate) fn build_cluster_info_response(state: &AppState) -> ClusterInfoRespon
         openraft::ServerState::Learner => "learner",
         openraft::ServerState::Shutdown => "shutdown",
     };
-    let leaderless_for_secs =
-        if metrics.state == openraft::ServerState::Leader || metrics.current_leader.is_some() {
-            None
-        } else {
-            use openraft::Instant as _;
-            let elapsed = metrics
-                .last_leader_contact
-                .as_ref()
-                .map(|contact| contact.elapsed())
-                .unwrap_or_else(|| state.started_at.elapsed());
-            Some(elapsed.as_secs())
-        };
+    let leaderless_for_secs = if metrics.state == openraft::ServerState::Leader {
+        None
+    } else {
+        use openraft::Instant as _;
+        let elapsed = metrics
+            .last_leader_contact
+            .as_ref()
+            .map(|contact| contact.elapsed())
+            .or_else(|| {
+                metrics_rx
+                    .last_leader_contact_at()
+                    .map(|contact| contact.elapsed())
+            })
+            .unwrap_or_else(|| state.started_at.elapsed());
+        Some(elapsed.as_secs())
+    };
     ClusterInfoResponse {
         cluster_id: state.cluster.cluster_id.clone(),
         node_id: state.cluster.node_id.clone(),

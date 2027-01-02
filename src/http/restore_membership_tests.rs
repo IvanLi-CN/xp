@@ -6,9 +6,10 @@ use axum::{
     http::{Method, Request, StatusCode, Uri, header},
 };
 use http_body_util::BodyExt as _;
+use openraft::async_runtime::Watch as _;
 use serde_json::json;
 use tempfile::TempDir;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tower::util::ServiceExt as _;
 
 use super::build_router;
@@ -268,7 +269,7 @@ async fn app_with_recording_raft_mode(
         )
         .unwrap(),
     ));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let calls = RecordedMembershipCalls::default();
     let raft: Arc<dyn RaftFacade> = Arc::new(RecordingRaft {
         inner: LocalRaft::new(store.clone(), rx),

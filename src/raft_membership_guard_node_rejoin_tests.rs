@@ -3,7 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use tokio::sync::{Mutex, watch};
+use openraft::async_runtime::Watch as _;
+use tokio::sync::Mutex;
 
 use crate::domain::{Node, NodeQuotaReset};
 use crate::raft::app::{LocalRaft, RaftFacade};
@@ -90,7 +91,7 @@ async fn absent_node_fixture(
         )
         .unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     // Keep the sender alive for the lifetime of the test's facade.
     std::mem::forget(metrics_tx);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));

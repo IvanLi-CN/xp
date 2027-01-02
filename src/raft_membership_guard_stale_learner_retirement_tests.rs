@@ -66,7 +66,7 @@ async fn stale_learner_retirement_removes_only_the_confirmed_learner_and_cleans_
         )
         .unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),

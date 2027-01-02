@@ -32,8 +32,9 @@
   so 0.9 receivers accept 0.10 leader snapshots. OpenRaft 0.10 data is forward-only unless a
   verified backup restores under 0.9.
 - `/api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
-  `leaderless_for_secs`. `xp-infra audit` fails persistent leaderless followers and local
-  apply-lag while keeping the existing `cluster_role` and `cluster_sync` checks.
+  `leaderless_for_secs` (null only for a leader; stale committed leader votes still report contact
+  age). `xp-infra audit` fails persistent leaderless/stale-contact followers and local apply-lag
+  while keeping the existing `cluster_role` and `cluster_sync` checks.
 
 ## Replacements / Background
 

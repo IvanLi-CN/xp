@@ -21,9 +21,9 @@
 所有参数严格解析，拒绝重复或未知参数；非零结果不得改记为通过。
 SSH 操作员必须为已登记的非 root、非 xp 用户。
 
-`audit` 读取 `/api/cluster/info`：follower 的 `leader_api_base_url` 为空且
-`leaderless_for_secs >= 300` 时 `cluster_leader` 失败（短于该窗口的启动瞬态输出 INFO）；
-本地 `last_log_index - last_applied > 1000` 时 `cluster_applied` 失败。
+`audit` 读取 `/api/cluster/info`：follower 的 `leaderless_for_secs >= 300` 时
+`cluster_leader` 失败（即使 `leader_api_base_url` 仍指向陈旧 leader；短于该窗口的空 URL 启动
+瞬态输出 INFO）；本地 `last_log_index - (last_applied or 0) > 1000` 时 `cluster_applied` 失败。
 
 ## Runtime 与归属
 

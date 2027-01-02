@@ -216,8 +216,9 @@ Domain（host 或 cgroup）、CPU、内存、Swap、root/data 文件系统与四
 ```
 
 `last_applied` / `last_log_index` 为本地已应用与已追加日志索引；`leaderless_for_secs` 仅在
-非 leader 且当前无已知 leader 时报告自上次 leader 接触（无接触则自进程启动）以来的秒数，
-供 `xp-infra audit` 区分启动瞬态与持久无主。
+leader 时为 null，非 leader 报告自上次接受 leader 接触（无接触则自进程启动）以来的秒数，
+即使本地 committed vote 仍指向已失联的旧 leader 也继续增长；供 `xp-infra audit` 区分启动
+瞬态、持久无主与陈旧 leader 接触。
 
 ### 2.2 生成 Join Token（leader 写）
 

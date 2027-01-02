@@ -3,7 +3,8 @@ use std::{
     sync::Arc,
 };
 
-use tokio::sync::{Mutex, watch};
+use openraft::async_runtime::Watch as _;
+use tokio::sync::Mutex;
 
 use crate::{
     domain::{Node, NodeQuotaReset},
@@ -64,7 +65,7 @@ async fn context(
         None,
         openraft::Membership::new(vec![voters], members).unwrap(),
     ));
-    let (_, metrics) = watch::channel(metrics);
+    let (_, metrics) = openraft_rt_tokio::TokioWatch::channel(metrics);
     (
         temp,
         Arc::new(LocalRaft::new(store.clone(), metrics)),

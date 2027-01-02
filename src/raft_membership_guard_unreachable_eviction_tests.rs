@@ -106,7 +106,7 @@ async fn unreachable_voter_eviction_requires_a_previewed_mapped_voter_and_endpoi
         None,
         openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    let (metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),
@@ -241,7 +241,7 @@ async fn unreachable_voter_eviction_rejects_a_confirmed_set_below_the_voter_floo
         )
         .unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
 
     let error = preview_unreachable_voter_eviction(raft, store, &target_node_id, &[], false)
@@ -356,7 +356,7 @@ async fn unreachable_voter_eviction_rejects_the_target_in_the_confirmed_set() {
         None,
         openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
 
     let error = preview_unreachable_voter_eviction(
@@ -456,7 +456,7 @@ async fn absent_pair_fixture(
         None,
         openraft::Membership::new(vec![voters], nodes).unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     std::mem::forget(_metrics_tx);
     let raft: Arc<dyn RaftFacade> = Arc::new(LocalRaft::new(store.clone(), metrics_rx));
     (raft, store, absent_a, absent_a_raft, absent_b_raft, temp)
@@ -576,7 +576,7 @@ async fn absent_eviction_removes_a_desired_state_node_without_a_raft_identity() 
         )
         .unwrap(),
     ));
-    let (_metrics_tx, metrics_rx) = watch::channel(metrics);
+    let (_metrics_tx, metrics_rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let retain_values = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(RepairingRaft {
         inner: LocalRaft::new(store.clone(), metrics_rx.clone()),

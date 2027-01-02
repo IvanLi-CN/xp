@@ -8,10 +8,11 @@ use axum::{
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt as _;
+use openraft::async_runtime::Watch as _;
 use serde_json::{Value, json};
 use sha2::Sha256;
 use tempfile::TempDir;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::Mutex;
 use tower::util::ServiceExt as _;
 
 use super::build_router;
@@ -396,7 +397,7 @@ fn app_with_deferred_promotion_variant(
         )
         .unwrap(),
     ));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let membership_changes = Arc::new(Mutex::new(Vec::new()));
     let raft: Arc<dyn RaftFacade> = Arc::new(DeferredPromotionRaft {
         inner: LocalRaft::new(store.clone(), rx),
@@ -510,7 +511,7 @@ fn app_with_blocking_catch_up_and_pending_xmux(
         )
         .unwrap(),
     ));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let wait_calls = Arc::new(Mutex::new(0));
     let promotion_calls = Arc::new(Mutex::new(0));
     let raft: Arc<dyn RaftFacade> = Arc::new(BlockingCatchUpRaft {

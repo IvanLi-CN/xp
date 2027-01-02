@@ -10,12 +10,13 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http_body_util::BodyExt;
+use openraft::async_runtime::Watch as _;
 use pretty_assertions::assert_eq;
 use serde_json::{Value, json};
 use serde_yaml::Value as YamlValue;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::sync::{Mutex, mpsc, watch};
+use tokio::sync::{Mutex, mpsc};
 use tower::util::ServiceExt;
 use uuid::Uuid;
 use wiremock::matchers::{method, path};
@@ -26,6 +27,8 @@ use app_config::{app_with_config, app_with_config_without_resource_worker};
 mod admin_auth_tests;
 #[path = "tests/browser_cors.rs"]
 mod browser_cors_routes;
+#[path = "tests/cluster_info.rs"]
+mod cluster_info;
 #[path = "tests/follower_draft.rs"]
 mod follower_draft;
 #[path = "tests/history_recovery_preflight.rs"]
@@ -531,7 +534,7 @@ pub(super) fn leader_raft(
         openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
             .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     Arc::new(LocalRaft::new(store, rx))
 }
 
@@ -557,7 +560,7 @@ fn no_leader_raft(
         openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
             .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     Arc::new(LocalRaft::new(store, rx))
 }
 
@@ -1744,7 +1747,7 @@ async fn delete_node_with_confirmed_endpoint_cleanup_rejects_stale_preview() {
     )
     .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
         inner: LocalRaft::new(store.clone(), rx),
         panic_on_add_learner: false,
@@ -2149,7 +2152,7 @@ async fn cluster_join_returns_json_error_when_add_learner_panics() {
         openraft::Membership::new(vec![std::collections::BTreeSet::from([raft_id])], nodes)
             .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
         inner: LocalRaft::new(store.clone(), rx),
         panic_on_add_learner: true,
@@ -2277,7 +2280,7 @@ async fn delete_node_stops_before_membership_when_voter_capability_is_unavailabl
     )
     .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
         inner: LocalRaft::new(store.clone(), rx),
         panic_on_add_learner: false,
@@ -2366,7 +2369,7 @@ async fn delete_node_does_not_start_timeout_before_voter_capability_barrier() {
     )
     .unwrap();
     metrics.membership_config = Arc::new(openraft::StoredMembership::new(None, membership));
-    let (_tx, rx) = watch::channel(metrics);
+    let (_tx, rx) = openraft_rt_tokio::TokioWatch::channel(metrics);
     let raft: Arc<dyn crate::raft::app::RaftFacade> = Arc::new(PanickingRaft {
         inner: LocalRaft::new(store.clone(), rx),
         panic_on_add_learner: false,
