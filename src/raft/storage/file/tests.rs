@@ -89,10 +89,7 @@ async fn upsert_endpoint_change_requests_rebuild_inbound() {
         },
         1,
     );
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![entry].into_iter().map(|entry| Ok((entry, None))),
-        ))
+    apply_entries(&mut state_machine, vec![entry])
         .await
         .unwrap();
 
@@ -120,17 +117,15 @@ async fn apply_mesh_switch_publishes_gate_before_reconcile_runs() {
         .unwrap();
 
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetMeshEnabled { enabled: false },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetMeshEnabled { enabled: false },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
 
     assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
     assert!(!store.lock().await.state().mesh_enabled);
@@ -150,16 +145,14 @@ async fn authoritative_normal_apply_does_not_queue_mesh_gate_writer() {
     let state_machine_inner = state_machine.inner.clone();
 
     let mut apply = tokio::spawn(async move {
-        state_machine
-            .apply(futures_util::stream::iter(
-                vec![build_entry(
-                    DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                    1,
-                )]
-                .into_iter()
-                .map(|entry| Ok((entry, None))),
-            ))
-            .await
+        apply_entries(
+            &mut state_machine,
+            vec![build_entry(
+                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+                1,
+            )],
+        )
+        .await
     });
     tokio::task::yield_now().await;
 
@@ -200,31 +193,27 @@ async fn ordinary_command_releases_fresh_join_mesh_gate_once_authenticated() {
         .await
         .unwrap();
 
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
 
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
 
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetMeshEnabled { enabled: false },
-                2,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetMeshEnabled { enabled: false },
+            2,
+        )],
+    )
+    .await
+    .unwrap();
     assert!(!gate.load(std::sync::atomic::Ordering::Acquire));
 }
 
@@ -252,22 +241,20 @@ async fn rejected_normal_command_still_releases_fresh_join_mesh_gate() {
         .unwrap();
 
     let node_id_for_command = node_id.clone();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::DeleteNode {
-                    node_id: node_id_for_command,
-                    delete_endpoints: false,
-                    expected_endpoint_ids: Vec::new(),
-                    join_session: None,
-                },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::DeleteNode {
+                node_id: node_id_for_command,
+                delete_endpoints: false,
+                expected_endpoint_ids: Vec::new(),
+                join_session: None,
+            },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
 
     assert!(store.lock().await.state().nodes.contains_key(&node_id));
     assert!(gate.load(std::sync::atomic::Ordering::Acquire));
@@ -282,17 +269,15 @@ async fn applied_state_releases_mesh_gate_after_a_caught_up_restart() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
     reconcile.hold_mesh_gate_until_raft_state().await;
     drop(state_machine);
 
@@ -327,17 +312,15 @@ async fn membership_and_blank_entries_keep_a_fresh_join_mesh_gate_closed() {
         let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile.clone())
             .await
             .unwrap();
-        state_machine
-            .apply(futures_util::stream::iter(
-                vec![openraft::impls::Entry {
-                    log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
-                    payload,
-                }]
-                .into_iter()
-                .map(|entry| Ok((entry, None))),
-            ))
-            .await
-            .unwrap();
+        apply_entries(
+            &mut state_machine,
+            vec![openraft::impls::Entry {
+                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+                payload,
+            }],
+        )
+        .await
+        .unwrap();
         assert!(
             !reconcile
                 .mesh_gate()
@@ -356,42 +339,38 @@ async fn membership_then_state_entry_releases_a_fresh_join_mesh_gate() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
-                payload: EntryPayload::Membership(
-                    openraft::Membership::new(
-                        vec![std::collections::BTreeSet::from([1])],
-                        std::collections::BTreeMap::from([(
-                            1u64,
-                            crate::raft::types::NodeMeta::default(),
-                        )]),
-                    )
-                    .unwrap(),
-                ),
-            }]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
     assert!(
         !reconcile
             .mesh_gate()
             .load(std::sync::atomic::Ordering::Acquire)
     );
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                2,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            2,
+        )],
+    )
+    .await
+    .unwrap();
     assert!(
         reconcile
             .mesh_gate()
@@ -409,26 +388,24 @@ async fn legacy_state_machine_meta_keeps_membership_only_restart_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
-                payload: EntryPayload::Membership(
-                    openraft::Membership::new(
-                        vec![std::collections::BTreeSet::from([1])],
-                        std::collections::BTreeMap::from([(
-                            1u64,
-                            crate::raft::types::NodeMeta::default(),
-                        )]),
-                    )
-                    .unwrap(),
-                ),
-            }]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
     let paths = StorePaths::new(tmp.path());
     let mut meta: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&paths.sm_meta_json).unwrap()).unwrap();
@@ -461,38 +438,34 @@ async fn legacy_state_machine_meta_keeps_blank_only_restart_closed() {
                 .await
                 .unwrap();
         if with_membership {
-            state_machine
-                .apply(futures_util::stream::iter(
-                    vec![openraft::impls::Entry {
-                        log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
-                        payload: EntryPayload::Membership(
-                            openraft::Membership::new(
-                                vec![std::collections::BTreeSet::from([1])],
-                                std::collections::BTreeMap::from([(
-                                    1u64,
-                                    crate::raft::types::NodeMeta::default(),
-                                )]),
-                            )
-                            .unwrap(),
-                        ),
-                    }]
-                    .into_iter()
-                    .map(|entry| Ok((entry, None))),
-                ))
-                .await
-                .unwrap();
-        }
-        state_machine
-            .apply(futures_util::stream::iter(
+            apply_entries(
+                &mut state_machine,
                 vec![openraft::impls::Entry {
-                    log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
-                    payload: EntryPayload::Blank,
-                }]
-                .into_iter()
-                .map(|entry| Ok((entry, None))),
-            ))
+                    log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+                    payload: EntryPayload::Membership(
+                        openraft::Membership::new(
+                            vec![std::collections::BTreeSet::from([1])],
+                            std::collections::BTreeMap::from([(
+                                1u64,
+                                crate::raft::types::NodeMeta::default(),
+                            )]),
+                        )
+                        .unwrap(),
+                    ),
+                }],
+            )
             .await
             .unwrap();
+        }
+        apply_entries(
+            &mut state_machine,
+            vec![openraft::impls::Entry {
+                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
+                payload: EntryPayload::Blank,
+            }],
+        )
+        .await
+        .unwrap();
         let paths = StorePaths::new(tmp.path());
         let mut meta: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&paths.sm_meta_json).unwrap()).unwrap();
@@ -534,37 +507,33 @@ async fn legacy_state_machine_meta_keeps_wal_only_restart_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
-                payload: EntryPayload::Membership(
-                    openraft::Membership::new(
-                        vec![std::collections::BTreeSet::from([1])],
-                        std::collections::BTreeMap::from([(
-                            1u64,
-                            crate::raft::types::NodeMeta::default(),
-                        )]),
-                    )
-                    .unwrap(),
-                ),
-            }]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                2,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 1),
+            payload: EntryPayload::Membership(
+                openraft::Membership::new(
+                    vec![std::collections::BTreeSet::from([1])],
+                    std::collections::BTreeMap::from([(
+                        1u64,
+                        crate::raft::types::NodeMeta::default(),
+                    )]),
+                )
+                .unwrap(),
+            ),
+        }],
+    )
+    .await
+    .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            2,
+        )],
+    )
+    .await
+    .unwrap();
     let paths = StorePaths::new(tmp.path());
     std::fs::write(
         &paths.wal_json,
@@ -606,17 +575,15 @@ async fn legacy_state_machine_meta_reopens_from_authenticated_snapshot_after_wal
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                2,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            2,
+        )],
+    )
+    .await
+    .unwrap();
 
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
@@ -660,17 +627,15 @@ async fn legacy_state_machine_meta_keeps_blank_snapshot_closed() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![openraft::impls::Entry {
-                log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
-                payload: EntryPayload::Blank,
-            }]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![openraft::impls::Entry {
+            log_id: LogId::new(openraft::impls::leader_id_adv::LeaderId::new(1, 1), 2),
+            payload: EntryPayload::Blank,
+        }],
+    )
+    .await
+    .unwrap();
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
     let paths = StorePaths::new(tmp.path());
@@ -829,17 +794,15 @@ async fn normal_apply_clears_pending_snapshot_marker_for_later_restart() {
     let mut restarted = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    restarted
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut restarted,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
     drop(restarted);
 
     let mut reopened = FileStateMachine::open(tmp.path(), store, reconcile.clone())

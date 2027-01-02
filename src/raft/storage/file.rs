@@ -311,6 +311,25 @@ struct PersistedStateMachineMeta {
     #[serde(default)]
     snapshot_install_pending: bool,
 }
+
+#[derive(serde::Serialize)]
+struct PersistedSnapshotMeta {
+    last_log_id: Option<LogId>,
+    last_membership: StoredMembership,
+    snapshot_id: String,
+}
+
+async fn write_snapshot_meta(path: &Path, meta: &SnapshotMeta) -> Result<(), std::io::Error> {
+    write_json(
+        path,
+        &PersistedSnapshotMeta {
+            last_log_id: meta.last_log_id,
+            last_membership: meta.last_membership.clone(),
+            snapshot_id: legacy_mesh::snapshot_identity(meta),
+        },
+    )
+    .await
+}
 #[derive(Debug)]
 struct StateMachineInner {
     last_applied: Option<LogId>,
@@ -450,7 +469,7 @@ impl openraft::RaftSnapshotBuilder<TypeConfig> for FileSnapshotBuilder {
         write_bytes(&self.paths.snapshot_data_json, &bytes)
             .await
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-        write_json(&self.paths.snapshot_meta_json, &meta)
+        write_snapshot_meta(&self.paths.snapshot_meta_json, &meta)
             .await
             .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
 
@@ -953,6 +972,19 @@ async fn write_owned_bytes(path: PathBuf, bytes: Vec<u8>) -> Result<(), std::io:
     })
     .await
     .expect("spawn_blocking write_bytes")
+}
+
+#[cfg(test)]
+async fn apply_entries(
+    state_machine: &mut FileStateMachine,
+    entries: Vec<Entry>,
+) -> Result<(), std::io::Error> {
+    state_machine
+        .apply(futures_util::stream::iter(
+            entries.into_iter().map(|entry| Ok((entry, None))),
+        ))
+        .await
+        .map(|_| ())
 }
 
 #[cfg(test)]

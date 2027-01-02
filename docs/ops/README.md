@@ -1221,9 +1221,10 @@ Optional Raft election knob:
     Full Pre-Vote protection and prompt removed-leader transfer require every voter upgraded to
     0.10. Named-field JSON Vote, AppendEntries, and ForwardToLeader messages remain
     cross-version compatible (new fields are optional); serialized error bodies do not. XP keeps
-    the chunked v1 snapshot and append wire via `openraft-legacy`. OpenRaft 0.10 data is
-    forward-only unless a verified backup restores under 0.9; take and verify a backup before
-    upgrading.
+    the chunked v1 snapshot and append wire via `openraft-legacy`, persists local snapshot metadata
+    with the derived `snapshot_id` slot, and keeps named-field JSON Vote/Entry/membership/snapshot
+    payloads 0.9-readable; binary rollback can read 0.10-written Raft data without a data-dir
+    restore.
   - `GET /api/cluster/info` additionally exposes `state`, `last_applied`, `last_log_index`, and
     `leaderless_for_secs` (null only for a leader; non-leaders report time since last accepted
     leader contact or process start, including stale committed leader votes). `xp-infra audit`
@@ -2067,6 +2068,9 @@ Rollback notes:
   asset SHA-256 values, phase, exit code, and a bounded error summary). A later successful upgrade
   deletes that diagnostic file.
 - On `xp` restart failures, `xp-ops upgrade` automatically rolls back to the previous `xp` binary.
+- OpenRaft 0.10 local snapshot metadata keeps the derived `snapshot_id` slot and named-field JSON
+  Vote/Entry/membership/snapshot payloads remain 0.9-readable, so automatic binary rollback can
+  read 0.10-written Raft data without restoring the data directory.
 - On managed-runtime or restart failures, `xp-ops upgrade` restores the previous Xray/cloudflared binaries, Xray config, and `xp` before returning failure.
 - If that failure happened after a self-upgrade re-exec, `xp-ops upgrade` also restores the previous `xp-ops` binary instead of leaving the node on the newer operator binary.
 

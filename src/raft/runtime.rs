@@ -45,6 +45,8 @@ fn build_production_openraft_config(
         install_snapshot_timeout: 30_000,
         enable_elect: options.enable_elect,
         enable_pre_vote: Some(true),
+        // OpenRaft 0.10 default: a restarted former leader campaigns in a higher term
+        // independent of enable_elect; hand leadership to a stable voter before stopping it.
         enable_leader_restore: Some(true),
         ..Default::default()
     }
@@ -293,6 +295,23 @@ mod tests {
         }
     }
 
+    async fn wait_for_pre_vote_requests(
+        counter: &AtomicUsize,
+        minimum: usize,
+        timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if counter.load(Ordering::Relaxed) >= minimum {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!("timeout waiting for {minimum} Pre-Vote requests");
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     struct TestRpcServer {
         base_url: String,
         shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
@@ -524,6 +543,7 @@ mod tests {
 
         // One-way partition: the lagging voter stops receiving leader replication and
         // heartbeats, but its outbound Pre-Vote requests still reach the healthy voters.
+        cluster.pre_vote_requests.store(0, Ordering::Relaxed);
         lagging_blocked.store(true, Ordering::Release);
         let late_user = pre_vote_test_user("pre-vote-user-2");
         rafts[0]
@@ -549,11 +569,9 @@ mod tests {
         // Multiple election timeouts elapse. Pre-Vote is rejected because the healthy leader's
         // lease is valid and the candidate's log is behind, so the candidate never increments
         // its term or disrupts the leader.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert!(
-            cluster.pre_vote_requests.load(Ordering::Relaxed) > 0,
-            "the lagging voter must have attempted at least one Pre-Vote round"
-        );
+        wait_for_pre_vote_requests(&cluster.pre_vote_requests, 2, Duration::from_secs(10))
+            .await
+            .expect("the lagging voter must have attempted multiple Pre-Vote rounds");
         let after_lagging = rafts[2].metrics().borrow().clone();
         assert_eq!(
             after_lagging.current_term, baseline_lagging.current_term,

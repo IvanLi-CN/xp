@@ -41,16 +41,14 @@ async fn explicit_mesh_switch_apply_is_bounded_by_mesh_body_guard() {
     let state_machine_inner = state_machine.inner.clone();
 
     let mut apply = tokio::spawn(async move {
-        state_machine
-            .apply(futures_util::stream::iter(
-                vec![build_entry(
-                    DesiredStateCommand::SetMeshEnabled { enabled: false },
-                    1,
-                )]
-                .into_iter()
-                .map(|entry| Ok((entry, None))),
-            ))
-            .await
+        apply_entries(
+            &mut state_machine,
+            vec![build_entry(
+                DesiredStateCommand::SetMeshEnabled { enabled: false },
+                1,
+            )],
+        )
+        .await
     });
     tokio::time::timeout(Duration::from_secs(4), &mut apply)
         .await
@@ -110,16 +108,14 @@ async fn initial_mesh_gate_apply_is_bounded_by_mesh_body_guard() {
     let state_machine_inner = state_machine.inner.clone();
 
     let mut apply = tokio::spawn(async move {
-        state_machine
-            .apply(futures_util::stream::iter(
-                vec![build_entry(
-                    DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                    1,
-                )]
-                .into_iter()
-                .map(|entry| Ok((entry, None))),
-            ))
-            .await
+        apply_entries(
+            &mut state_machine,
+            vec![build_entry(
+                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+                1,
+            )],
+        )
+        .await
     });
     tokio::time::timeout(Duration::from_secs(4), &mut apply)
         .await

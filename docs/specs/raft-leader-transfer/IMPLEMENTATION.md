@@ -52,6 +52,9 @@
   and audits `cluster_leader` (300-second persistent leaderless/stale-contact threshold with
   transient INFO) and `cluster_applied` (1000-entry local apply-lag threshold, treating asymmetric
   null indices as transient).
+- Local Raft snapshot metadata persists the derived `snapshot_id` slot and named-field JSON Vote,
+  Entry, membership, and snapshot payloads remain 0.9-readable; binary rollback can read
+  0.10-written Raft data without a data-dir restore.
 - The operator-facing command, automatic election control, and failure boundaries are documented in
   `docs/ops/README.md`, `docs/ops/docker.md`, `docs/ops/env/xp.env.example`, `GLOSSARY.md`, and
   `docs/adr/0058-node-local-raft-automatic-election-switch.md`.
@@ -64,9 +67,11 @@
 - `bun run check:fixture-policy`: 53 passed, 0 failed
 - `cargo check --lib --tests`: passed
 - `cargo clippy -- -D warnings`: passed
-- `cargo test --lib raft`: 137 passed, 0 failed
-- `cargo test --lib raft::storage::file`: 34 passed, 0 failed (includes the moved
-  `snapshot_migration` tests)
+- `cargo test --lib raft`: 139 passed, 0 failed
+- `cargo test --lib raft::storage::file`: 35 passed, 0 failed (includes the moved
+  `snapshot_migration` tests and persisted legacy snapshot metadata layout)
+- `cargo test --lib control_plane_mesh::mesh_fallback_tests`: 6 passed, 0 failed (includes
+  transfer-leader and signed Mesh legacy 404 coverage)
 - `cargo test --lib raft::network_http::tests`: 8 passed, 0 failed
 - `cargo test --lib pre_vote`: 5 passed, 0 failed (legacy 404 grant, production unsigned-404 Mesh
   fallback, unreachable failure, three-voter one-way-partition regression, and multi-voter
@@ -87,8 +92,6 @@
   compatibility and the 404 Pre-Vote grant fallback are unit-tested, but full Pre-Vote protection
   and prompt removed-leader transfer require every voter upgraded to 0.10. Legacy snapshot
   transfer-id normalization is unit-tested against the v1 wire metadata.
-- OpenRaft 0.10 data is forward-only unless an operator verifies a backup restores under 0.9;
-  take a verified backup before upgrading.
 - Older targets without the route cannot be used; upgrade the target first.
 
 ## Related Changes

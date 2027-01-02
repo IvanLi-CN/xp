@@ -123,7 +123,7 @@ pub(super) async fn install(
     write_bytes(&state_machine.paths.snapshot_data_json, &persisted_buf)
         .await
         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
-    write_json(&state_machine.paths.snapshot_meta_json, meta)
+    write_snapshot_meta(&state_machine.paths.snapshot_meta_json, meta)
         .await
         .map_err(|e| io_err(ErrorSubject::Snapshot(None), ErrorVerb::Write, e))?;
     state_machine.inner.lock().await.snapshot_install_pending = false;

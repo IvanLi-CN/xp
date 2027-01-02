@@ -124,30 +124,26 @@ async fn modern_marker_survives_progress_after_snapshot_watermark() {
     let mut state_machine = FileStateMachine::open(tmp.path(), store.clone(), reconcile.clone())
         .await
         .unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
-                1,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 1 },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
     let mut builder = state_machine.get_snapshot_builder().await;
     builder.build_snapshot().await.unwrap();
-    state_machine
-        .apply(futures_util::stream::iter(
-            vec![build_entry(
-                DesiredStateCommand::SetReverseMeshEpoch { epoch: 2 },
-                2,
-            )]
-            .into_iter()
-            .map(|entry| Ok((entry, None))),
-        ))
-        .await
-        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::SetReverseMeshEpoch { epoch: 2 },
+            2,
+        )],
+    )
+    .await
+    .unwrap();
     reconcile.hold_mesh_gate_until_raft_state().await;
     drop(state_machine);
 

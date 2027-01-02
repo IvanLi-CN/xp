@@ -2,12 +2,14 @@
 
 ## Lifecycle / Compatibility
 
-- This is a new active topic. Existing Raft membership and snapshot formats are unchanged.
+- This is a new active topic. Raft membership invariants are unchanged; OpenRaft 0.10 adds
+  Pre-Vote and transfer-leader RPCs while preserving 0.9-readable local snapshot metadata.
 - A target must run a build with the signed `/_internal/raft/elect` route. Older targets fail
   closed instead of attempting a raw Raft edit.
 - Node-local `XP_RAFT_ENABLE_ELECT` (`--raft-enable-elect <BOOL>`) controls **Automatic Election**
-  via OpenRaft `Config::enable_elect` with no Raft protocol, schema, membership, or snapshot format
-  changes. Both shipped Compose templates default to `true` only when unset
+  via OpenRaft `Config::enable_elect`; the switch itself adds no membership or storage format
+  change, while the OpenRaft 0.10 upgrade below changes protocol and storage behavior. Both shipped
+  Compose templates default to `true` only when unset
   (`${XP_RAFT_ENABLE_ELECT-true}`), and `xp-ops container run` forwards the value verbatim so empty
   or whitespace-padded values fail startup.
 - OpenRaft 0.10.2 is used with Pre-Vote enabled (`Config::enable_pre_vote = Some(true)`) for
@@ -29,8 +31,9 @@
   ForwardToLeader messages are cross-version compatible (new fields optional); serialized error
   bodies are not. XP keeps the chunked v1 snapshot and append wire through `openraft-legacy`, and
   rewrites the v1 `SnapshotMeta.snapshot_id` to the payload's derived `snapshot-{index}` identity
-  so 0.9 receivers accept 0.10 leader snapshots. OpenRaft 0.10 data is forward-only unless a
-  verified backup restores under 0.9.
+  so 0.9 receivers accept 0.10 leader snapshots. Local snapshot metadata persists the derived
+  `snapshot_id` slot and named-field JSON Vote, Entry, membership, and snapshot payloads remain
+  0.9-readable, so binary rollback does not require restoring the Raft data directory.
 - `/api/cluster/info` exposes `state`, `last_applied`, `last_log_index`, and
   `leaderless_for_secs` (null only for a leader; stale committed leader votes still report contact
   age). `xp-infra audit` fails persistent leaderless/stale-contact followers and local apply-lag

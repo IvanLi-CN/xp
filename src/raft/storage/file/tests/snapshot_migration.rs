@@ -7,6 +7,46 @@ use crate::{
 };
 
 #[tokio::test]
+async fn persisted_snapshot_meta_keeps_legacy_snapshot_id_layout() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reconcile = ReconcileHandle::noop();
+    let store = JsonSnapshotStore::load_or_init(test_store_init(tmp.path())).unwrap();
+    let store = Arc::new(Mutex::new(store));
+    let mut state_machine = FileStateMachine::open(tmp.path(), store, reconcile)
+        .await
+        .unwrap();
+    apply_entries(
+        &mut state_machine,
+        vec![build_entry(
+            DesiredStateCommand::CompatNoop {
+                note: "snapshot-meta".to_owned(),
+            },
+            1,
+        )],
+    )
+    .await
+    .unwrap();
+    let snapshot = state_machine
+        .get_snapshot_builder()
+        .await
+        .build_snapshot()
+        .await
+        .unwrap();
+    let paths = StorePaths::new(tmp.path());
+    let expected = super::legacy_mesh::snapshot_identity(&snapshot.meta);
+    let raw: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&paths.snapshot_meta_json).unwrap()).unwrap();
+    assert_eq!(raw["snapshot_id"], expected);
+    let legacy: openraft_legacy::network_v1::SnapshotMeta<TypeConfig> =
+        serde_json::from_value(raw).unwrap();
+    assert_eq!(legacy.snapshot_id, expected);
+    assert_eq!(legacy.into_meta(), snapshot.meta);
+    let payload: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&paths.snapshot_data_json).unwrap()).unwrap();
+    assert_eq!(payload["snapshot_id"], expected);
+}
+
+#[tokio::test]
 async fn install_snapshot_migrates_legacy_grants_state_to_v10() {
     let tmp = tempfile::tempdir().unwrap();
     let reconcile = ReconcileHandle::noop();

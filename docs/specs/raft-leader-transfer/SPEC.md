@@ -69,8 +69,9 @@
 - XP MUST expose the node-local boolean configuration `XP_RAFT_ENABLE_ELECT` (CLI
   `--raft-enable-elect <BOOL>`) defaulting to `true` and strictly rejecting empty or invalid
   boolean values at startup.
-- XP MUST forward the value into OpenRaft `Config::enable_elect` without changing Raft protocol,
-  schema, capability barriers, WAN election/heartbeat timeouts, or membership invariants.
+- XP MUST forward the value into OpenRaft `Config::enable_elect` without changing membership
+  invariants or WAN election/heartbeat timeouts; the OpenRaft 0.10 protocol, storage, and
+  capability changes are governed by REQ-LEADER-HANDOFF-006.
 - Setting `XP_RAFT_ENABLE_ELECT=false` MUST keep the node a full Raft voter (voting quorum, log
   replication, and traffic forwarding) while suppressing timeout-driven automatic elections.
 - Setting `XP_RAFT_ENABLE_ELECT=false` does not alter initial `initialize()` bootstrap or force a
@@ -133,6 +134,9 @@
   malformed values MUST fail normalization.
 - The existing `cluster_role` and `cluster_sync` checks and `/api/health` readiness contract MUST
   remain unchanged.
+- `cluster_applied` compares only local `last_log_index` and `last_applied`; cross-node
+  replication lag is surfaced through the `cluster_leader` stale-contact threshold rather than a
+  cross-node index comparison.
 
 ## Verification
 
@@ -191,8 +195,10 @@
   decision tests.
 - covers: `REQ-LEADER-HANDOFF-007`
 - Pass condition: follower response exposes `state`, `last_applied`, `last_log_index`, and
-  `leaderless_for_secs`; transient leaderless followers pass with INFO, persistent leaderless
-  followers and applied-lag followers fail; leader fixture remains compatible.
+  `leaderless_for_secs`; stale leader contact and vote-change tests retain leaderless age;
+  transient empty-URL leaderless followers pass with INFO, persistent leaderless/stale-contact
+  followers fail even with a non-empty stale URL; applied-lag followers fail and asymmetric null
+  applied/log indices are handled per REQ-LEADER-HANDOFF-007; leader fixture remains compatible.
 
 ## Related ADRs
 

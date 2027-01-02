@@ -74,8 +74,9 @@ healthy leader.
   of silently falling back to `true`.
 - Pre-Vote and the signed `/raft/transfer-leader` RPC are new 0.10 peer capabilities. Mixed
   clusters remain available during a rolling upgrade, but term-inflation protection and prompt
-  removed-leader transfer require every voter upgraded. OpenRaft 0.10 data is forward-only unless
-  an operator verifies a backup restores under 0.9; take a verified backup before upgrading.
+  removed-leader transfer require every voter upgraded. Local Raft snapshot metadata preserves the
+  derived `snapshot_id` slot and named-field JSON remains 0.9-readable, so binary rollback can
+  read data written by 0.10 without restoring the data directory.
 - A follower that stays leaderless or without fresh leader contact for 300 seconds, or falls more
   than 1000 entries behind local applied state, now fails `xp-infra audit` instead of reporting a
   healthy cluster role.
