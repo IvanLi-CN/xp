@@ -694,7 +694,7 @@ fn should_sniff_target(resolver: &Resolver, peer: SocketAddr, target: &RequestTa
     let domain = resolver
         .domain_for(*ip)
         .or_else(|| resolver.fake_domain(*ip));
-    let key = sniff_failure_key(domain.as_deref(), Some(*ip), &ip.to_string());
+    let key = sniff_failure_key(domain.as_deref(), Some(*ip), "");
     !resolver.sniff_failure_skipped(&key)
 }
 

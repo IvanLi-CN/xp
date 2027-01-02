@@ -302,14 +302,20 @@ async fn proxy_server_upstream_for_host(
     Ok(fallback)
 }
 
+fn default_nameserver_addr(config: &ClientConfig) -> Option<SocketAddr> {
+    config
+        .dns
+        .default_nameserver
+        .iter()
+        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+}
+
 fn fallback_bootstrap_addr(config: &ClientConfig) -> Option<SocketAddr> {
-    config.dns.effective_bootstrap_addr().ok().or_else(|| {
-        config
-            .dns
-            .default_nameserver
-            .iter()
-            .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-    })
+    config
+        .dns
+        .effective_bootstrap_addr()
+        .ok()
+        .or_else(|| default_nameserver_addr(config))
 }
 
 async fn resolve_proxy_address_protected(
@@ -533,12 +539,7 @@ async fn direct_dns_upstream(
     {
         return Ok(address);
     }
-    Ok(config
-        .dns
-        .default_nameserver
-        .iter()
-        .find_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-        .unwrap_or(fallback))
+    Ok(default_nameserver_addr(config).unwrap_or(fallback))
 }
 
 /// Builds a snapshot with an explicit cross-platform outbound [`SocketProtector`].
