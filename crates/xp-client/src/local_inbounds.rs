@@ -703,7 +703,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn local_inbound_fallback_to_proxy_pools_selected_endpoint_in_direct_mode() {
+        let mut cfg = config();
+        let mut bad = endpoint("ep-b", "us3-b", ss(), None);
+        bad.server.address = "not-a-host-port".into();
+        cfg.endpoints = vec![endpoint("ep-a", "us3-a", ss(), None), bad];
+        cfg.selected = "ep-a".into();
+        cfg.routing.mode = crate::routing::RoutingMode::Direct;
+        cfg.routing.proxy_groups = vec![group("🛬 proxy", &["ep-b", "PROXY"], false)];
+        cfg.routing
+            .group_selections
+            .insert("🛬 proxy".into(), "ep-b".into());
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::LandingGroup {
+                    name: "🛬 proxy".into(),
+                },
+                enabled: true,
+                port: Some(45671),
+            });
+        let snapshot =
+            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+                .await
+                .expect("snapshot");
+        assert!(
+            snapshot.pools.contains_key("ep-a"),
+            "local inbound PROXY fallback must pool the selected endpoint"
+        );
+        assert!(!snapshot.pools.contains_key("ep-b"));
+    }
+
+    #[tokio::test]
     async fn local_inbound_explicit_endpoint_is_strictly_required_in_direct_mode() {
+        let mut cfg = config();
+        let mut bad = endpoint("ep-bad", "us3-bad", ss(), None);
+        bad.server.address = "not-a-host-port".into();
+        cfg.endpoints = vec![bad];
+        cfg.selected = "ep-bad".into();
+        cfg.routing.mode = crate::routing::RoutingMode::Direct;
+        cfg.ingress
+            .as_mut()
+            .unwrap()
+            .local_inbounds
+            .push(LocalInboundConfig {
+                target: LocalInboundTarget::AccessPoint {
+                    endpoint_id: "ep-bad".into(),
+                    name: "us3-bad".into(),
+                },
+                enabled: true,
+                port: Some(45672),
+            });
+        let err =
+            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+                .await
+                .err()
+                .expect("invalid explicit local inbound endpoint must fail");
+        assert!(format!("{err:#}").contains("ep-bad"), "{err:#}");
+    }
+
+    #[tokio::test]
+    async fn retained_unavailable_access_point_does_not_fail_snapshot() {
         let mut cfg = config();
         cfg.endpoints = vec![endpoint("ep-a", "us3-a", ss(), None)];
         cfg.selected = "ep-a".into();
@@ -718,14 +780,15 @@ mod tests {
                     name: "missing".into(),
                 },
                 enabled: true,
-                port: Some(45672),
+                port: Some(45673),
             });
-        let err =
-            crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
-                .await
-                .err()
-                .expect("missing explicit local inbound endpoint must fail");
-        assert!(format!("{err:#}").contains("ep-missing"), "{err:#}");
+        let retained = entries(&cfg);
+        assert!(retained.iter().any(|entry| {
+            entry.key == "ap:ep-missing" && !entry.available && entry.config.enabled
+        }));
+        crate::config::build_routing_snapshot(&cfg, crate::profile::ResourceProfile::Soft)
+            .await
+            .expect("retained unavailable local inbound must not fail snapshot");
     }
 
     #[cfg(unix)]

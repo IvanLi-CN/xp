@@ -2,9 +2,15 @@ use super::tests::{ScratchDir, VALID_PROJECTION};
 use super::*;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-fn free_local_port_excluding(excluded: &[u16]) -> u16 {
+fn next_local_port_candidate() -> u16 {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     // Stay below the OS ephemeral range so proxy dials cannot grab the chosen port.
-    for port in 32000u16..33000 {
+    32000 + (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
+}
+
+fn free_local_port_excluding(excluded: &[u16]) -> u16 {
+    for _ in 0..1000 {
+        let port = next_local_port_candidate();
         if excluded.contains(&port) {
             continue;
         }
@@ -18,7 +24,8 @@ fn free_local_port_excluding(excluded: &[u16]) -> u16 {
 }
 
 fn occupy_local_port_excluding(excluded: &[u16]) -> (std::net::TcpListener, u16) {
-    for port in 32000u16..33000 {
+    for _ in 0..1000 {
+        let port = next_local_port_candidate();
         if excluded.contains(&port) {
             continue;
         }

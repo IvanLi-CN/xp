@@ -475,12 +475,9 @@ pub async fn build_routing_snapshot_with_protector(
         protector.is_none() && config.wan_iface.is_none() && config.ingress.is_some();
     let mut resolved_cache: HashMap<String, std::result::Result<std::net::IpAddr, String>> =
         HashMap::new();
-    let local_inbound_targets: Vec<PolicyTarget> = config
-        .ingress
-        .as_ref()
+    let local_inbound_targets: Vec<PolicyTarget> = crate::local_inbounds::entries(config)
         .into_iter()
-        .flat_map(|ingress| ingress.local_inbounds.iter())
-        .filter(|entry| entry.enabled)
+        .filter(|entry| entry.available && entry.config.enabled)
         .map(|entry| crate::local_inbounds::target_policy_target(&entry.target))
         .collect();
     let local_inbound_needs_proxy = local_inbound_targets
@@ -490,16 +487,24 @@ pub async fn build_routing_snapshot_with_protector(
         let mut needed = compiled.needed_endpoints(config.routing.mode);
         let mut strict = compiled.required_endpoints(config.routing.mode);
         let mut local_inbound_requires_selected = false;
+        let mut local_inbound_may_select_proxy = false;
         for target in &local_inbound_targets {
             compiled.groups.collect_dialed(target, &mut needed);
             compiled.groups.collect_required(target, &mut strict);
             if compiled.groups.resolve_target_readonly(target) == ResolvedTarget::Proxy {
                 local_inbound_requires_selected = true;
             }
+            if compiled.groups.may_select_proxy(target) {
+                local_inbound_may_select_proxy = true;
+            }
         }
         if local_inbound_requires_selected && !selected_id.is_empty() {
             needed.insert(selected_id.clone());
             strict.insert(selected_id.clone());
+        } else if local_inbound_may_select_proxy && !selected_id.is_empty() {
+            // A preferred group member may be skipped after pool construction, so keep the
+            // selected endpoint pooled as the runtime PROXY fallback.
+            needed.insert(selected_id.clone());
         }
         let mut selected_added = match config.routing.mode {
             RoutingMode::Rule => {

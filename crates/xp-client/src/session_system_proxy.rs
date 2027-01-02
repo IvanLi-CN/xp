@@ -54,29 +54,9 @@ impl ClientSession {
     }
 
     /// Validates a pending system proxy port / LAN sharing change without mutating config.
-    ///
-    /// `check_bind` must be false only when the connected runtime already owns the same port
-    /// and the change is a LAN-sharing toggle that will release it during reconnect/reload.
-    pub fn validate_mixed_listen_change(
-        &self,
-        port: u16,
-        allow_lan: bool,
-        check_bind: bool,
-    ) -> Result<()> {
-        let mut candidate = self.config.clone();
-        let ingress = candidate
-            .ingress
-            .get_or_insert_with(ClientIngressConfig::default);
-        let loopback_ip = if allow_lan && !ingress.mixed_listen.ip().is_ipv4() {
-            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
-        } else {
-            ingress.mixed_listen.ip()
-        };
-        ingress.mixed_listen = std::net::SocketAddr::new(loopback_ip, port);
-        ingress.allow_lan = allow_lan;
-        local_inbounds::validate_mixed_listen_port(&candidate, port, check_bind)?;
-        candidate.validate_with(self.profile)?;
-        Ok(())
+    pub fn validate_mixed_listen_change(&self, port: u16, allow_lan: bool) -> Result<()> {
+        self.validated_mixed_listen_candidate(port, allow_lan)
+            .map(|_| ())
     }
 
     /// Persists a system proxy port / LAN sharing change without touching the runtime.
@@ -87,7 +67,13 @@ impl ClientSession {
         if self.mixed_listen().port() == port && self.allow_lan() == allow_lan {
             return Ok(());
         }
-        let check_bind = self.runtime.is_none() || port != self.mixed_listen().port();
+        let candidate = self.validated_mixed_listen_candidate(port, allow_lan)?;
+        store::save(&self.config_path, &candidate)?;
+        self.config = candidate;
+        Ok(())
+    }
+
+    fn validated_mixed_listen_candidate(&self, port: u16, allow_lan: bool) -> Result<ClientConfig> {
         let mut candidate = self.config.clone();
         let ingress = candidate
             .ingress
@@ -99,10 +85,9 @@ impl ClientSession {
         };
         ingress.mixed_listen = std::net::SocketAddr::new(loopback_ip, port);
         ingress.allow_lan = allow_lan;
+        let check_bind = !(self.runtime.is_some() && port == self.mixed_listen().port());
         local_inbounds::validate_mixed_listen_port(&candidate, port, check_bind)?;
         candidate.validate_with(self.profile)?;
-        store::save(&self.config_path, &candidate)?;
-        self.config = candidate;
-        Ok(())
+        Ok(candidate)
     }
 }

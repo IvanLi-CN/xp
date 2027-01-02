@@ -189,8 +189,7 @@ pub(crate) async fn apply_mixed_listen_change(
     if target_port == prev_port && target_allow_lan == prev_allow_lan {
         return Ok(prev_port);
     }
-    let check_bind = !(was_connected && target_port == prev_port);
-    guard.validate_mixed_listen_change(target_port, target_allow_lan, check_bind)?;
+    guard.validate_mixed_listen_change(target_port, target_allow_lan)?;
 
     let host_reload = was_connected && hooks.reloads_connected_ingress();
     if was_connected && !host_reload {
@@ -201,6 +200,8 @@ pub(crate) async fn apply_mixed_listen_change(
         .apply_mixed_listen_config(target_port, target_allow_lan)
         .await;
     if result.is_ok() && host_reload {
+        // Host-owned reloads (Android VpnService) are asynchronous; a dispatch failure rolls
+        // back synchronously, while a later tunnel failure is surfaced by host error state.
         result = hooks.on_ingress_config_changed();
         if result.is_err() {
             let _ = guard

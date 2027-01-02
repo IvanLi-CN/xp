@@ -59,12 +59,15 @@ fn scratch_config() -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir.join("config.json")
 }
-fn free_ui_port(bind_addr: &str, excluded: &[u16]) -> u16 {
+fn next_ui_port_candidate() -> u16 {
     static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     // Stay below the OS ephemeral range so proxy dials cannot grab the chosen port.
+    33000 + (NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000)
+}
+
+fn free_ui_port(bind_addr: &str, excluded: &[u16]) -> u16 {
     for _ in 0..1000 {
-        let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
-        let port = 33000 + offset;
+        let port = next_ui_port_candidate();
         if excluded.contains(&port) {
             continue;
         }
@@ -78,10 +81,8 @@ fn free_ui_port(bind_addr: &str, excluded: &[u16]) -> u16 {
 }
 
 fn occupy_ui_port_excluding(bind_addr: &str, excluded: &[u16]) -> (std::net::TcpListener, u16) {
-    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
     for _ in 0..1000 {
-        let offset = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 1000;
-        let port = 33000 + offset;
+        let port = next_ui_port_candidate();
         if excluded.contains(&port) {
             continue;
         }

@@ -43,13 +43,14 @@
     `session_system_proxy.rs` 提供端口编辑与随机；`local_inbounds.rs` 校验与本地入站端口冲突并
     分配可用端口；`local_proxy.rs` 支持回环或 IPv4 通配监听并沿用局域网对端过滤。连接中修改会
     先校验：未变更或非法输入直接返回且不断开；桌面端断开并按新配置重连，Android 通过 host
-    reload 保留 `VpnService`。系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机
-    与状态，局域网共享仅由顶部全局卡片控制。
+    reload 保留 `VpnService`。Android host reload 为异步投递，实际 `VpnService` 重载失败由 host
+    错误状态呈现，不自动回滚已保存配置。系统代理配置仍写入回环地址；设置页系统代理卡片只含
+    端口编辑/随机与状态，局域网共享仅由顶部全局卡片控制。
 - Verification commands:
   - `cargo fmt --all -- --check`
   - `cargo clippy -p xp-client -p xp-client-ui -p xp-client-macos --all-targets -- -D warnings`
   - `cargo clippy -p xp-client-android --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（352 passed）
+  - `cargo test -p xp-client`（354 passed）
   - 端到端：`cargo test -p xp-client global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds`
   - `cargo test -p xp-client-ui`（7 passed）
   - `cargo test -p xp-client-android`（13 passed）
