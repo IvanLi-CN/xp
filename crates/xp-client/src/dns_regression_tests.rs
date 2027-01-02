@@ -309,6 +309,8 @@ async fn geoip_fallback_lookup_is_case_insensitive() {
     let main = spawn_dns(|name, qtype| {
         if qtype == crate::dns_codec::TYPE_AAAA {
             Some(MockReply::Addresses(Vec::new(), 60))
+        } else if name == "private.example" {
+            Some(MockReply::Addresses(vec!["10.1.2.3".parse().unwrap()], 60))
         } else {
             Some(MockReply::Addresses(
                 vec!["203.0.113.5".parse().unwrap()],

@@ -110,6 +110,52 @@ async fn socks5_connect_and_udp_associate_and_metrics() {
 }
 
 #[tokio::test]
+async fn mapped_ip_direct_connects_by_domain() {
+    let echo = echo_server().await;
+    let dns_mock = spawn_dns(|name, qtype| {
+        if name == "mapped.example" && qtype == crate::dns_codec::TYPE_A {
+            Some(MockReply::Addresses(vec!["127.0.0.1".parse().unwrap()], 60))
+        } else {
+            Some(MockReply::Addresses(Vec::new(), 60))
+        }
+    })
+    .await;
+    let mut cfg = direct_config(
+        vec![
+            "DOMAIN-SUFFIX,mapped.example,DIRECT".into(),
+            "MATCH,REJECT".into(),
+        ],
+        RoutingMode::Rule,
+    );
+    cfg.dns.enhanced_mode = DnsEnhancedMode::RedirHost;
+    cfg.dns.nameserver = vec![format!("127.0.0.1:{}", dns_mock.addr.port())];
+    cfg.dns.direct_nameserver = vec![format!("127.0.0.1:{}", dns_mock.addr.port())];
+    let resolver = Arc::new(Resolver::with_config(
+        &cfg.dns,
+        &std::collections::BTreeMap::new(),
+        &cfg.sniffer,
+        &cfg.diagnostics,
+        ResourceProfile::Soft,
+    ));
+    resolver.seed_test_mapping("mapped.example", "198.51.100.42".parse().unwrap());
+    let (proxy, dispatcher, _metrics) =
+        spawn_local_proxy_for_config(&cfg, Arc::clone(&resolver), None).await;
+    dispatcher.set_resolver(Arc::clone(&resolver));
+    let (mut stream, status) = crate::test_support::socks5_connect(
+        proxy.local_addr(),
+        "198.51.100.42".parse().unwrap(),
+        echo.port(),
+    )
+    .await
+    .expect("socks5");
+    assert_eq!(status, 0);
+    stream.write_all(b"mapped").await.unwrap();
+    let mut back = [0u8; 6];
+    stream.read_exact(&mut back).await.unwrap();
+    assert_eq!(&back, b"mapped");
+}
+
+#[tokio::test]
 async fn http_connect_plain_http_and_reject_share_one_port() {
     let echo = echo_server().await;
     let origin = http_origin().await;
