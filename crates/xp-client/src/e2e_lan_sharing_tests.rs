@@ -9,10 +9,10 @@ use super::e2e_client_tests::{
 };
 use crate::config::ClientIngressMode;
 use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
-use crate::policy_groups::{GroupType, ProxyGroup};
 use crate::profile::ResourceProfile;
 use crate::routing::RoutingMode;
 use crate::session::ClientSession;
+use crate::test_support::landing_group;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -36,22 +36,15 @@ fn validate_lan_ipv4(ip: Ipv4Addr) -> Result<Ipv4Addr, String> {
     Ok(ip)
 }
 
-fn local_lan_ipv4() -> Result<Option<Ipv4Addr>, String> {
-    if let Ok(raw) = std::env::var("XP_E2E_LAN_IP") {
-        let ip = raw
-            .trim()
-            .parse::<Ipv4Addr>()
-            .map_err(|err| format!("invalid XP_E2E_LAN_IP {raw:?}: {err}"))?;
-        return validate_lan_ipv4(ip).map(Some);
-    }
+fn local_private_ipv4_interfaces() -> Vec<Ipv4Addr> {
+    let mut interfaces = Vec::new();
     // Safety: `getifaddrs` returns a linked list valid until `freeifaddrs`.
     unsafe {
         let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
         if libc::getifaddrs(&mut list) != 0 {
-            return Ok(None);
+            return interfaces;
         }
         let mut current = list;
-        let mut chosen = None;
         while !current.is_null() {
             let ifa = &*current;
             let required_flags = (libc::IFF_UP | libc::IFF_RUNNING) as u32;
@@ -63,33 +56,32 @@ fn local_lan_ipv4() -> Result<Option<Ipv4Addr>, String> {
                 let sin = &*ifa.ifa_addr.cast::<libc::sockaddr_in>();
                 let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
                 if validate_lan_ipv4(ip).is_ok() {
-                    chosen = Some(ip);
-                    break;
+                    interfaces.push(ip);
                 }
             }
             current = ifa.ifa_next;
         }
         libc::freeifaddrs(list);
-        Ok(chosen)
     }
+    interfaces
 }
 
-fn landing_group(name: &str, proxies: &[&str]) -> ProxyGroup {
-    ProxyGroup {
-        name: name.to_owned(),
-        kind: GroupType::Select,
-        proxies: proxies.iter().map(|proxy| (*proxy).to_owned()).collect(),
-        url: None,
-        interval: None,
-        tolerance: None,
-        timeout: None,
-        default_selected: None,
-        strategy: None,
-        lazy: true,
-        max_failed_times: None,
-        hidden: false,
-        disable_udp: false,
+fn local_lan_ipv4() -> Result<Option<Ipv4Addr>, String> {
+    let interfaces = local_private_ipv4_interfaces();
+    if let Ok(raw) = std::env::var("XP_E2E_LAN_IP") {
+        let ip = raw
+            .trim()
+            .parse::<Ipv4Addr>()
+            .map_err(|err| format!("invalid XP_E2E_LAN_IP {raw:?}: {err}"))?;
+        let ip = validate_lan_ipv4(ip)?;
+        if !interfaces.contains(&ip) {
+            return Err(format!(
+                "XP_E2E_LAN_IP {ip} is not an active local private/CGNAT IPv4 interface"
+            ));
+        }
+        return Ok(Some(ip));
     }
+    Ok(interfaces.into_iter().next())
 }
 
 async fn proxied_get(addr: SocketAddr, origin_port: u16) -> io::Result<String> {
@@ -153,19 +145,22 @@ async fn assert_lan_blocked(addr: SocketAddr) {
 
 #[tokio::test]
 async fn global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds() {
-    // Loopback-only environments explicitly skip with a reason; CI may set
-    // XP_E2E_REQUIRE_LAN=1 to make the missing LAN interface fatal instead.
+    // Missing LAN interfaces fail by default so CI cannot silently skip this coverage.
+    // Local loopback-only shells may opt out with XP_E2E_ALLOW_NO_LAN=1.
     let lan_ip = match local_lan_ipv4() {
         Ok(Some(ip)) => ip,
         Ok(None) => {
-            if std::env::var("XP_E2E_REQUIRE_LAN").is_ok_and(|value| value == "1") {
-                panic!("XP_E2E_REQUIRE_LAN=1 requires a private LAN IPv4 address");
+            if std::env::var("XP_E2E_ALLOW_NO_LAN").is_ok_and(|value| value == "1") {
+                eprintln!(
+                    "skipping LAN sharing E2E: XP_E2E_ALLOW_NO_LAN=1 and no private LAN IPv4"
+                );
+                return;
             }
-            eprintln!(
-                "skipping LAN sharing E2E: no non-loopback private IPv4 interface; \
-                 set XP_E2E_LAN_IP"
+            panic!(
+                "LAN sharing E2E requires a non-loopback private/CGNAT IPv4 interface; \
+                 set XP_E2E_LAN_IP to an active local interface address or \
+                 XP_E2E_ALLOW_NO_LAN=1 to skip"
             );
-            return;
         }
         Err(err) => panic!("{err}"),
     };

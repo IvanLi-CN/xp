@@ -24,6 +24,9 @@
 - 2027-01-02：按评审修复订阅刷新后的 Access Point 入口重映射、逐 Entry 目标错误隔离、LAN
   开关竞态、Android 重载 connecting 状态、系统代理编辑会话代次、PortEditor 自动聚焦、LAN 端到端
   逐出口验证与并发覆盖、测试端口共享辅助及 TUN/LAN 文档一致性。
+- 2027-01-02：按净室复审修复运行时网络变化后重算本地入站、Android VpnService 按配置端口与
+  LAN 地址绑定、TUN 本地代理复用监听、本地入站编辑会话代次、同端口无操作保存、LAN E2E 缺失
+  接口默认失败及 CI UI/Android 测试覆盖。
 
 ## Replacements / Background
 

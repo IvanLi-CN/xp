@@ -330,6 +330,7 @@ impl ClientRuntime {
     async fn reconcile_local_inbounds(&self, config: &ClientConfig) {
         let _guard = self.local_inbound_reconcile.lock().await;
         let desired = desired_local_inbounds(config);
+        let snapshot = self.dispatcher.snapshot();
         let mut removed = Vec::new();
         {
             let mut slots = self.local_inbounds.lock().expect("local inbounds");
@@ -339,6 +340,7 @@ impl ClientRuntime {
                     desired.get(&key).is_some_and(|want| {
                         slot.listen == want.listen
                             && slot.target == want.target
+                            && snapshot.pinned_target_error(&want.target).is_none()
                             && matches!(slot.state, InboundState::Running(_))
                     })
                 });
@@ -353,7 +355,6 @@ impl ClientRuntime {
             }
         }
         let mut started = Vec::new();
-        let snapshot = self.dispatcher.snapshot();
         let context = LocalProxyContext {
             dispatcher: Arc::clone(&self.dispatcher),
             resolver: Arc::clone(&self.resolver),
@@ -419,6 +420,7 @@ impl ClientRuntime {
             .await?;
         let active_gen = self.activate(generation)?;
         *self.protector.lock().expect("protector") = protector;
+        self.reconcile_local_inbounds(config).await;
         Ok(active_gen)
     }
 

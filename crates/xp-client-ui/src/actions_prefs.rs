@@ -57,6 +57,12 @@ fn bind_local_inbound_callbacks(
     tray_weak: OptionalTray,
 ) {
     {
+        let f = Arc::clone(&filters);
+        window.on_begin_local_inbound_edit(move || {
+            f.lock().expect("filters").local_inbound_edit_generation += 1;
+        });
+    }
+    {
         let (s, r, f, w, t) = (
             Arc::clone(&session),
             rt.clone(),
@@ -99,6 +105,7 @@ fn bind_local_inbound_callbacks(
         window.on_save_local_inbound_port(move |key, raw| {
             let key = key.to_string();
             let raw = raw.to_string();
+            let generation = f.lock().expect("filters").local_inbound_edit_generation;
             let s = Arc::clone(&s);
             let f = Arc::clone(&f);
             let w = w.clone();
@@ -107,7 +114,9 @@ fn bind_local_inbound_callbacks(
                 let parsed = raw
                     .trim()
                     .parse::<u16>()
-                    .map_err(|_| anyhow::anyhow!("端口必须是 1-65535 的数字"));
+                    .ok()
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| anyhow::anyhow!("端口必须是 1-65535 的数字"));
                 let mut guard = s.lock().await;
                 let res = match parsed {
                     Ok(port) => guard.set_local_inbound_port(&key, port).await,
@@ -115,17 +124,20 @@ fn bind_local_inbound_callbacks(
                 };
                 let view = guard.snapshot_view(false);
                 drop(guard);
-                dispatch_view(w.clone(), t, f, view);
+                dispatch_view(w.clone(), t, Arc::clone(&f), view);
                 match res {
                     Ok(()) => {
                         let key = key.clone();
+                        let f_clear = Arc::clone(&f);
                         let w_clear = w.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(win) = w_clear.upgrade()
-                                && win.get_local_inbound_editing_key().as_str() == key
-                            {
-                                win.set_local_inbound_editing_key("".into());
-                                win.set_local_inbound_port_draft("".into());
+                            if let Some(win) = w_clear.upgrade() {
+                                finish_local_inbound_edit(
+                                    &win,
+                                    &f_clear.lock().expect("filters"),
+                                    &key,
+                                    generation,
+                                );
                             }
                         });
                         toast_on_ui(w, "端口已更新");
@@ -166,6 +178,24 @@ fn bind_local_inbound_callbacks(
 
 pub(crate) fn mixed_listen_edit_current(filters: &UiFilterState, generation: u64) -> bool {
     filters.mixed_listen_edit_generation == generation
+}
+
+pub(crate) fn local_inbound_edit_current(filters: &UiFilterState, generation: u64) -> bool {
+    filters.local_inbound_edit_generation == generation
+}
+
+pub(crate) fn finish_local_inbound_edit(
+    win: &MainWindow,
+    filters: &UiFilterState,
+    key: &str,
+    generation: u64,
+) {
+    if win.get_local_inbound_editing_key().as_str() == key
+        && local_inbound_edit_current(filters, generation)
+    {
+        win.set_local_inbound_editing_key("".into());
+        win.set_local_inbound_port_draft("".into());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -240,8 +270,9 @@ pub(crate) async fn apply_mixed_listen_change(
         }
     }
     if let Some(filters) = filters {
-        let connecting = hooks.is_connecting().unwrap_or(false);
-        filters.lock().expect("filters").connecting = connecting;
+        let observed = hooks.is_connecting();
+        let mut guard = filters.lock().expect("filters");
+        guard.connecting = observed.unwrap_or(guard.connecting);
     }
     match result {
         Ok(()) => Ok(guard.mixed_listen().port()),
@@ -309,14 +340,12 @@ fn bind_system_proxy_inbound_callbacks(
                     Ok(port) => {
                         let w_clear = w.clone();
                         let _ = slint::invoke_from_event_loop(move || {
-                            if let Some(win) = w_clear.upgrade()
-                                && mixed_listen_edit_current(
+                            if let Some(win) = w_clear.upgrade() {
+                                finish_mixed_listen_edit(
+                                    &win,
                                     &f_clear.lock().expect("filters"),
                                     generation,
-                                )
-                            {
-                                win.set_mixed_listen_editing(false);
-                                win.set_mixed_listen_port_draft("".into());
+                                );
                             }
                         });
                         toast_on_ui(w, &format!("系统代理端口已更新为 {port}"));
@@ -386,6 +415,13 @@ fn bind_system_proxy_inbound_callbacks(
                 }
             });
         });
+    }
+}
+
+pub(crate) fn finish_mixed_listen_edit(win: &MainWindow, filters: &UiFilterState, generation: u64) {
+    if mixed_listen_edit_current(filters, generation) {
+        win.set_mixed_listen_editing(false);
+        win.set_mixed_listen_port_draft("".into());
     }
 }
 

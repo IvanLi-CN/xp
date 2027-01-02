@@ -480,13 +480,22 @@ impl SingleProcessAndroidEngine {
         }
     }
 
-    /// Reserves a loopback HTTP/SOCKS5 listener port for `VpnService.Builder.setHttpProxy`.
+    /// Reserves the configured HTTP/SOCKS5 listener port for `VpnService.Builder.setHttpProxy`.
     pub fn reserve_local_proxy_port(&self) -> Result<u16> {
-        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .context("bind Android VPN loopback HTTP proxy")?;
+        let bind_addr = self.block_on_session(async {
+            let guard = self.session.lock().await;
+            let addr = guard.mixed_bind_addr();
+            if addr.ip().is_ipv6() && addr.ip().is_loopback() {
+                std::net::SocketAddr::from(([127, 0, 0, 1], addr.port()))
+            } else {
+                addr
+            }
+        });
+        let listener = xp_client::local_inbounds::bind_listener(bind_addr)
+            .with_context(|| format!("bind Android VPN HTTP proxy {bind_addr}"))?;
         let port = listener
             .local_addr()
-            .context("loopback proxy local_addr")?
+            .context("Android VPN proxy local_addr")?
             .port();
         *self
             .reserved_local_proxy

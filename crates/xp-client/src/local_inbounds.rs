@@ -332,8 +332,8 @@ pub fn allocate_port(config: &ClientConfig) -> Result<u16> {
     allocate_port_for(config, bind_ip, "local inbound port")
 }
 
-/// Validates a manually selected port against the configuration and optionally the OS.
-pub fn validate_port(config: &ClientConfig, key: &str, port: u16, check_bind: bool) -> Result<()> {
+/// Validates a manually selected port against the configuration and the OS.
+pub fn validate_port(config: &ClientConfig, key: &str, port: u16) -> Result<()> {
     anyhow::ensure!(port != 0, "local inbound port is 0");
     check_port_conflicts(config, port, Some(key), true)?;
     let bind_ip = if allow_lan(config) {
@@ -341,7 +341,7 @@ pub fn validate_port(config: &ClientConfig, key: &str, port: u16, check_bind: bo
     } else {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
     };
-    validate_port_bind(bind_ip, port, check_bind)
+    validate_port_bind(bind_ip, port, true)
 }
 
 fn reserved_ports(config: &ClientConfig) -> BTreeSet<u16> {
@@ -632,9 +632,9 @@ mod tests {
         let port = allocate_port(&cfg).expect("allocate");
         assert_ne!(port, 40000);
         assert_ne!(port, 40001);
-        let err = validate_port(&cfg, "other", 40000, false).unwrap_err();
+        let err = validate_port(&cfg, "other", 40000).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
-        let err = validate_port(&cfg, "other", 40001, false).unwrap_err();
+        let err = validate_port(&cfg, "other", 40001).unwrap_err();
         assert!(err.to_string().contains("conflicts"));
     }
 

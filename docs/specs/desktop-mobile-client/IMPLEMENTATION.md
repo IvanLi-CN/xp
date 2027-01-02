@@ -61,7 +61,8 @@
   `route -n get` 校验归属 `10.0.0.1`/自身 `utun`（规避 macOS BSD `route delete` 忽略不匹配
   网关误删他人分流路由）并移除错误的 `lo0` 主机路由；`TUN Mode` 下按 `ingress.mixed_listen`
   监听兼容本地代理（默认 `127.0.0.1:7890`，开启 LAN Sharing 时为 IPv4 通配；不启系统代理），
-  bind/attach 失败会报错并回滚 TUN 连接；`helper_install.rs` 自动检测已
+  使用 `bind_listener` 复用 `TIME_WAIT` 端口并在挂载 packet I/O 前绑定，bind/attach 失败会报错
+  并回滚 TUN 连接；`helper_install.rs` 自动检测已
   安装 helper 二进制差异并在启动 `TUN Mode` 时提示升级，`xp-client-ui` 在切换期间锁定菜单并
   强制重同步原生 `CheckMenuItem` 勾选态、任意失败步骤回退并恢复原已连接模式；
   `--install-tun-helper`/`--tun-helper-status` 与 `scripts/macos/{install,uninstall}-tun-helper.sh`
@@ -84,9 +85,10 @@
   `NativeBridge.kt` 在加载原生库前设置 `SLINT_FONT_PATH`（优先 `Roboto` 与简体/泛 CJK 字体，
   避开 ColorOS 等 ROM 将 `zh-Hant` 指向繁体子集导致 `fontique 0.12` 漏显简体字），并在
   `jni_bridge.rs` 的 `resolve_android_slint_font_path` 保持同一候选列表供单测校验；
-  `XpVpnService` 在 API 29+ 通过 `NativeBridge.nativeReserveLocalProxyPort` 预绑定
-  `127.0.0.1:0` 回环混合代理并在 `VpnService.Builder.setHttpProxy` 注册（排除
-  `localhost`/`127.0.0.1`/`::1`），防止底层 Wi-Fi 手动 `HttpProxy` 旁路节点分流；采用后台单线程
+  `XpVpnService` 在 API 29+ 通过 `NativeBridge.nativeReserveLocalProxyPort` 预绑定配置的
+  `ingress.mixed_listen` 端口与 `mixed_bind_addr()` 地址并在 `VpnService.Builder.setHttpProxy`
+  注册（排除 `localhost`/`127.0.0.1`/`::1`），绑定失败时终止 VPN 启动并显示错误，防止底层
+  Wi-Fi 手动 `HttpProxy` 旁路节点分流；采用后台单线程
   `ExecutorService` + 代次号避免主线程 ANR，在 API 34+ 传递
   `FOREGROUND_SERVICE_TYPE_SPECIAL_USE`，常驻通知提供应用内 `PendingIntent`「断开」按钮，使用
   `10.0.0.2/30` 与 DNS `10.0.0.1`，并在 `NetworkCallback` 中过滤 `NET_CAPABILITY_NOT_VPN`

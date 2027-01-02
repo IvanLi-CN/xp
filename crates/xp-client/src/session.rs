@@ -569,10 +569,11 @@ impl ClientSession {
     /// Edits one local inbound port; invalid or occupied ports keep the previous value.
     pub async fn set_local_inbound_port(&mut self, key: &str, port: u16) -> Result<()> {
         let entry = self.local_inbound_entry(key)?;
-        let mut candidate = self.config.clone();
-        if entry.config.port != Some(port) {
-            local_inbounds::validate_port(&candidate, key, port, true)?;
+        if entry.config.port == Some(port) {
+            return Ok(());
         }
+        let mut candidate = self.config.clone();
+        local_inbounds::validate_port(&candidate, key, port)?;
         let ingress = candidate
             .ingress
             .get_or_insert_with(ClientIngressConfig::default);

@@ -62,6 +62,7 @@ pub struct UiFilterState {
     pub recovery_action: String,
     pub connecting: bool,
     pub mixed_listen_edit_generation: u64,
+    pub local_inbound_edit_generation: u64,
     pub close_to_tray: bool,
     pub hide_dock_icon: bool,
     pub launch_at_login: bool,

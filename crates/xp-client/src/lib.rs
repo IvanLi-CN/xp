@@ -48,3 +48,5 @@ pub mod vlan_view;
 mod e2e_client_tests;
 #[cfg(test)]
 mod e2e_lan_sharing_tests;
+#[cfg(test)]
+mod test_support;

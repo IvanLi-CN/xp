@@ -81,6 +81,8 @@
   CGNAT 等局域网对端；公网对端在握手前丢弃，不获得代理服务；界面必须显示无认证风险提示；
   切换开关必须同时重绑系统代理与全部已启用 Entry 的监听地址，无需逐项操作。
 - 开启 **LAN Sharing** 不新增认证机制。
+- 当前 LAN Sharing 仅绑定 IPv4 通配地址；若 `ingress.mixed_listen` 配置为 IPv6 回环 `[::1]`，
+  开启 LAN Sharing 时归一化为 `127.0.0.1:<port>` 并持久化，关闭后不自动恢复原 IPv6 地址。
 - 每个 Entry 的启用开关只控制该 Entry 自身，不改变全局 **LAN Sharing** 设置。
 
 ### REQ-CLPI-006：使用方式与出口绑定

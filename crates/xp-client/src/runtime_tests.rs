@@ -6,6 +6,7 @@ use crate::config::{
 use crate::ingress_config::{ClientIngressConfig, LocalInboundConfig, LocalInboundTarget};
 use crate::packet_io::memory;
 use crate::routing::{RoutingConfig, RoutingMode};
+use crate::test_support::landing_group;
 use std::io;
 use xp_test_ports::free_port;
 use xp_transport::socket_protector_fn;
@@ -179,24 +180,6 @@ fn local_inbound_entry(id: &str, name: &str, port: u16, enabled: bool) -> LocalI
         },
         enabled,
         port: Some(port),
-    }
-}
-
-fn landing_group(name: &str, proxies: &[&str]) -> crate::policy_groups::ProxyGroup {
-    crate::policy_groups::ProxyGroup {
-        name: name.to_owned(),
-        kind: crate::policy_groups::GroupType::Select,
-        proxies: proxies.iter().map(|proxy| (*proxy).to_owned()).collect(),
-        url: None,
-        interval: None,
-        tolerance: None,
-        timeout: None,
-        default_selected: None,
-        strategy: None,
-        lazy: true,
-        max_failed_times: None,
-        hidden: false,
-        disable_udp: false,
     }
 }
 
@@ -460,6 +443,52 @@ async fn unavailable_local_inbound_target_reports_error_without_blocking_others(
     assert!(matches!(
         statuses.get("ap:ep-good"),
         Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == good_port
+    ));
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn network_change_downgrades_running_local_inbound_when_target_pool_disappears() {
+    let port = free_port("127.0.0.1", &[]);
+    let mut cfg = base_config();
+    cfg.endpoints = vec![local_inbound_endpoint("ep-1", "us3-a")];
+    cfg.selected = "ep-1".into();
+    cfg.routing.proxy_groups = vec![landing_group("🛬 test", &["ep-1"])];
+    cfg.ingress = Some(ClientIngressConfig {
+        local_inbounds: vec![LocalInboundConfig {
+            target: LocalInboundTarget::LandingGroup {
+                name: "🛬 test".into(),
+            },
+            enabled: true,
+            port: Some(port),
+        }],
+        ..Default::default()
+    });
+    let options = RuntimeOptions {
+        profile: ResourceProfile::Soft,
+        protector: None,
+        local_proxy_listen: None,
+        vlan_priority_cidrs: None,
+        vlan_tcp_dialer: None,
+    };
+    let runtime = ClientRuntime::start(&cfg, options)
+        .await
+        .expect("start with running local inbound");
+    assert!(matches!(
+        runtime.local_inbound_statuses().get("landing:🛬 test"),
+        Some(LocalInboundRuntimeStatus::Listening { addr }) if addr.port() == port
+    ));
+
+    let mut unavailable = cfg.clone();
+    unavailable.routing.proxy_groups[0].proxies = vec!["REJECT".into()];
+    runtime
+        .notify_network_changed(&unavailable, None)
+        .await
+        .expect("network change with unavailable target");
+    assert!(matches!(
+        runtime.local_inbound_statuses().get("landing:🛬 test"),
+        Some(LocalInboundRuntimeStatus::Error(error))
+            if error.contains("target unavailable")
     ));
     runtime.shutdown().await;
 }

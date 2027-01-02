@@ -1,6 +1,6 @@
 //! Shared deterministic local port helpers for tests.
 
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 const BASE: u16 = 20000;
@@ -76,9 +76,4 @@ pub fn occupy_port(bind_addr: &str, excluded: &[u16]) -> (TcpListener, u16) {
         "no occupiable port in {BASE}..{} on {bind_addr}",
         BASE + SPAN
     );
-}
-
-/// Convenience loopback address for tests that only need one free port.
-pub fn free_loopback_addr() -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], free_port("127.0.0.1", &[])))
 }

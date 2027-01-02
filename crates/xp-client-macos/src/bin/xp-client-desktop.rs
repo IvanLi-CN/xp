@@ -197,12 +197,12 @@ impl PlatformHooks for MacosHostHooks {
                 };
                 let utun_name = helper.utun_name().to_owned();
                 let utun_io = UtunPacketIo::new(utun_fd, usize::from(mtu))?;
+                let bind_addr = session.mixed_bind_addr();
+                let listener = xp_client::local_inbounds::bind_listener(bind_addr)
+                    .with_context(|| format!("bind TUN local proxy {bind_addr}"))?;
                 session.attach_packet_io(utun_io)?;
                 // Keep the local mixed proxy listening (without enabling system proxy) so
                 // existing proxy-aware clients do not hit ECONNREFUSED in TUN mode.
-                let bind_addr = session.mixed_bind_addr();
-                let listener = std::net::TcpListener::bind(bind_addr)
-                    .with_context(|| format!("bind TUN local proxy {bind_addr}"))?;
                 session
                     .attach_local_proxy(listener)
                     .context("attach TUN local proxy")?;

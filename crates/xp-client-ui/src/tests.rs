@@ -31,10 +31,11 @@ fn init_headless_platform() -> Rc<MinimalSoftwareWindow> {
 }
 
 #[derive(Default)]
-struct ReloadHooks {
+pub(super) struct ReloadHooks {
     reloads: std::sync::atomic::AtomicUsize,
     disconnects: std::sync::atomic::AtomicUsize,
     connecting: std::sync::atomic::AtomicBool,
+    fail_first: std::sync::atomic::AtomicBool,
 }
 
 impl crate::PlatformHooks for ReloadHooks {
@@ -49,6 +50,12 @@ impl crate::PlatformHooks for ReloadHooks {
     fn on_ingress_config_changed(&self) -> anyhow::Result<()> {
         self.reloads
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .fail_first
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            anyhow::bail!("reload failed");
+        }
         Ok(())
     }
 
@@ -68,6 +75,14 @@ fn scratch_config() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("xp-client-ui-test-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     dir.join("config.json")
+}
+
+fn wait_for(condition: &mut dyn FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !condition() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(condition(), "condition timed out");
 }
 #[test]
 fn about_view_version_and_mihomo_workflow_bind_cleanly() {
@@ -308,13 +323,35 @@ rules:
     win.set_local_inbound_editing_key("".into());
     win.set_local_inbound_port_draft("".into());
 
-    let wait_for = |condition: &mut dyn FnMut() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !condition() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(condition(), "condition timed out");
-    };
+    let filters = controller.filters();
+    win.set_local_inbound_editing_key(key.clone().into());
+    win.set_local_inbound_port_draft("12345".into());
+    win.invoke_begin_local_inbound_edit();
+    let stale_generation = filters
+        .lock()
+        .expect("filters")
+        .local_inbound_edit_generation;
+    win.invoke_begin_local_inbound_edit();
+    crate::actions_prefs::finish_local_inbound_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        &key,
+        stale_generation,
+    );
+    assert_eq!(win.get_local_inbound_editing_key().as_str(), key);
+    assert_eq!(win.get_local_inbound_port_draft().as_str(), "12345");
+    let current_generation = filters
+        .lock()
+        .expect("filters")
+        .local_inbound_edit_generation;
+    crate::actions_prefs::finish_local_inbound_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        &key,
+        current_generation,
+    );
+    assert!(win.get_local_inbound_editing_key().is_empty());
+    assert!(win.get_local_inbound_port_draft().is_empty());
 
     win.invoke_toggle_local_inbound(key.clone().into());
     wait_for(&mut || {
@@ -488,14 +525,6 @@ rules:
         base_port.to_string()
     );
 
-    let wait_for = |condition: &mut dyn FnMut() -> bool| {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while !condition() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(condition(), "condition timed out");
-    };
-
     let (occupied, occupied_port) = occupy_port("127.0.0.1", &[base_port]);
     let err = rt
         .block_on(crate::actions_prefs::apply_mixed_listen_change(
@@ -572,9 +601,15 @@ rules:
     assert!(filters.lock().expect("filters").connecting);
 
     let mut stale_view = rt.block_on(async { session.lock().await.snapshot_view(false) });
-    crate::actions::overlay_connecting(&mut stale_view, &filters.lock().expect("filters"));
+    stale_view.connecting = false;
+    let dispatched_connecting = crate::actions::dispatch_view(
+        win.as_weak(),
+        crate::actions::empty_tray_slot(),
+        Arc::clone(&filters),
+        stale_view,
+    );
     assert!(
-        stale_view.connecting,
+        dispatched_connecting,
         "unrelated snapshots must not clear host connecting state"
     );
 

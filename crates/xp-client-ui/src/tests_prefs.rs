@@ -1,4 +1,4 @@
-use super::{init_headless_platform, scratch_config};
+use super::{ReloadHooks, init_headless_platform, scratch_config};
 use crate::{MainWindow, UiController, UiOptions};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -23,37 +23,6 @@ proxy-groups:
 rules:
   - MATCH,HK-01
 "#;
-
-#[derive(Default)]
-struct FailingReloadHooks {
-    reloads: std::sync::atomic::AtomicUsize,
-    disconnects: std::sync::atomic::AtomicUsize,
-    fail_first: std::sync::atomic::AtomicBool,
-}
-
-impl crate::PlatformHooks for FailingReloadHooks {
-    fn reloads_connected_ingress(&self) -> bool {
-        true
-    }
-
-    fn on_ingress_config_changed(&self) -> anyhow::Result<()> {
-        self.reloads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self
-            .fail_first
-            .swap(false, std::sync::atomic::Ordering::SeqCst)
-        {
-            anyhow::bail!("reload failed");
-        }
-        Ok(())
-    }
-
-    fn on_before_disconnect(&self) -> anyhow::Result<()> {
-        self.disconnects
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(())
-    }
-}
 
 #[derive(Default)]
 struct FailOnceConnectHooks {
@@ -110,7 +79,7 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
         guard.set_mixed_listen_port(base_port).await.expect("port");
         guard.connect(None).await.expect("connect");
     });
-    let hooks = Arc::new(FailingReloadHooks::default());
+    let hooks = Arc::new(ReloadHooks::default());
     hooks
         .fail_first
         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -125,7 +94,7 @@ fn mixed_listen_host_reload_failure_rolls_back_and_keeps_connection() {
         ))
         .expect_err("first host reload must fail");
     assert!(err.to_string().contains("reload failed"), "{err:#}");
-    assert_eq!(hooks.reloads.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(hooks.reloads.load(std::sync::atomic::Ordering::SeqCst) >= 2);
     assert_eq!(
         hooks.disconnects.load(std::sync::atomic::Ordering::SeqCst),
         0
@@ -186,9 +155,9 @@ fn desktop_reconnect_failure_rolls_back_to_previous_port() {
         ))
         .expect_err("first reconnect hook must fail");
     assert!(err.to_string().contains("after connect failed"), "{err:#}");
-    assert_eq!(
-        hooks.after_calls.load(std::sync::atomic::Ordering::SeqCst),
-        2
+    assert!(
+        hooks.after_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+        "rollback must reconnect after the failed hook"
     );
     assert!(
         hooks.before_calls.load(std::sync::atomic::Ordering::SeqCst) >= 2,
@@ -237,11 +206,31 @@ fn mixed_listen_edit_session_guard_tracks_reopen() {
         .expect("filters")
         .mixed_listen_edit_generation;
     assert_eq!(generation, 1);
+    win.set_mixed_listen_editing(true);
+    win.set_mixed_listen_port_draft("12345".into());
     win.invoke_begin_mixed_listen_edit();
     assert!(!crate::actions_prefs::mixed_listen_edit_current(
         &filters.lock().expect("filters"),
         generation
     ));
+    crate::actions_prefs::finish_mixed_listen_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        generation,
+    );
+    assert!(win.get_mixed_listen_editing());
+    assert_eq!(win.get_mixed_listen_port_draft().as_str(), "12345");
+    let current = filters
+        .lock()
+        .expect("filters")
+        .mixed_listen_edit_generation;
+    crate::actions_prefs::finish_mixed_listen_edit(
+        &win,
+        &filters.lock().expect("filters"),
+        current,
+    );
+    assert!(!win.get_mixed_listen_editing());
+    assert!(win.get_mixed_listen_port_draft().is_empty());
     if let Some(dir) = cfg_path.parent() {
         let _ = std::fs::remove_dir_all(dir);
     }

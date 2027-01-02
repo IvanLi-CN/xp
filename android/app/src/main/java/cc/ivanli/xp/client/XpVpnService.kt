@@ -199,17 +199,20 @@ class XpVpnService : VpnService() {
         var reservedProxy = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val proxyPort = NativeBridge.nativeReserveLocalProxyPort()
-            if (proxyPort in 1..65535) {
-                reservedProxy = true
-                builder.setHttpProxy(
-                    ProxyInfo.buildDirectProxy(
-                        "127.0.0.1",
-                        proxyPort,
-                        listOf("localhost", "127.0.0.1", "::1"),
-                    ),
-                )
-                Log.i(TAG, "configured VPN loopback HTTP proxy 127.0.0.1:$proxyPort")
+            if (proxyPort !in 1..65535) {
+                Log.e(TAG, "failed to reserve VPN local proxy port")
+                NativeBridge.nativeOnVpnPermissionDenied("无法绑定本地代理端口")
+                return false
             }
+            reservedProxy = true
+            builder.setHttpProxy(
+                ProxyInfo.buildDirectProxy(
+                    "127.0.0.1",
+                    proxyPort,
+                    listOf("localhost", "127.0.0.1", "::1"),
+                ),
+            )
+            Log.i(TAG, "configured VPN HTTP proxy 127.0.0.1:$proxyPort")
         }
 
         val pfd = builder.establish()

@@ -24,20 +24,26 @@
     错误，不静默改绑；Unix 下先以关闭地址复用方式绑定以原子拒绝占用，成功后监听前开启复用，仅对
     旧版本遗留的无复用 `TIME_WAIT` 端口在连接探测确认无监听者时回退到带复用绑定。
   - `REQ-CLPI-003` / `REQ-CLPI-004`：端口编辑和随机操作经 `validate_port` / `allocate_port` 校验；
-    非法、冲突或占用输入返回错误并保留旧配置；随机结果写入配置并立即生效，之后仍可编辑。
+    非法、冲突或占用输入返回错误并保留旧配置；保存为当前端口时直接返回，不重写配置或重载
+    runtime；随机结果写入配置并立即生效，之后仍可编辑。
   - `REQ-CLPI-005`：全局配置字段 `ingress.allow_lan` 默认关闭，统一控制系统代理与全部本地入站。
     关闭时系统代理保留配置的回环 IP（默认 `127.0.0.1`，允许 IPv6 `[::1]`），本地入站绑定回环
     地址；开启时全部绑定 IPv4 通配地址，并在 `local_proxy.rs` 接受连接时只放行 loopback、
     RFC1918、link-local、CGNAT 与 IPv6 ULA/link-local 对端，公网对端在握手前丢弃。切换开关会
     重绑系统代理与全部已启用 Entry；不新增认证，界面在本地入站配置区域顶部显示唯一全局开关与
-    无认证提示。Android `VpnService` 的 loopback HTTP 代理固定绑定 `127.0.0.1`，不随全局开关开放。
+    无认证提示。当前仅监听 IPv4 通配地址；开启 LAN Sharing 时配置中的 IPv6 回环 `[::1]` 归一化
+    为 `127.0.0.1:<port>` 并持久化，关闭后不自动恢复原 IPv6 地址。Android `VpnService` HTTP 代理
+    按配置的 `mixed_listen` 端口与 `mixed_bind_addr()` 绑定（`[::1]` 回环归一化为 IPv4 回环）；
+    绑定失败时终止本次 VPN 启动并显示错误，不静默启动无代理隧道。
   - `REQ-CLPI-006`：`dispatch.rs::RoutingSnapshot::decide_pinned` 直接解析 Entry 绑定的
     `PolicyTarget`，绕过全局路由规则和模式；`local_proxy.rs` 为每个 Entry 端口固定该目标，
     保留原始主机名并 fail-closed，不回落 DIRECT 或全局规则。监听器可同时接受多个程序连接，
     端到端测试覆盖同一 Entry 端口的并发请求。
   - `REQ-CLPI-007`：`runtime.rs` 在 SystemProxy 与 TUN 模式下独立启动/停止每个启用且可用的
     Entry，并暴露 `LocalInboundRuntimeStatus::Listening` / `Error`；目标缺少有效传输池时记录
-    `target unavailable` 并停止该 Entry，不影响其他 Entry。`session_view.rs` 生成逐 Entry 状态、
+    `target unavailable` 并停止该 Entry，不影响其他 Entry。`reload` 与 `notify_network_changed`
+    在激活新快照后重新 reconcile，目标池消失时把运行中 Entry 降级为 `Failed`，目标恢复时重试。
+    `session_view.rs` 生成逐 Entry 状态、
     错误以及全局 LAN Sharing 状态；设置页以紧凑两行展示入口、端口操作、启用与状态/错误，每个
     Entry 只有一个启用开关。客户端未运行时监听器随 runtime 关闭，重启按配置恢复。
   - `REQ-CLPI-008`：未修改 `🛬 {base}` 落地组、**Access Point** 或订阅投影语义；未新增公网代理、认证、远程
@@ -46,24 +52,30 @@
     `session_system_proxy.rs` 提供端口编辑与随机；`local_inbounds.rs` 校验与本地入站端口冲突并
     分配可用端口；`local_proxy.rs` 支持回环或 IPv4 通配监听并沿用局域网对端过滤。连接中修改会
     先校验：未变更或非法输入直接返回且不断开；桌面端断开并按新配置重连，失败时回滚旧端口并恢复
-    连接；Android 通过 host reload 保留 `VpnService`。系统代理端口编辑使用编辑会话代次，迟到的
-    保存成功回调不会关闭重新打开的编辑器；`PortEditor` 打开时自动聚焦输入框。Android host
-    reload 为异步投递，实际 `VpnService` 重载失败由 host 错误状态呈现，不自动回滚已保存配置。
+    连接；Android 通过 host reload 保留 `VpnService`。系统代理与本地入站端口编辑均使用编辑会话
+    代次，迟到的保存成功回调不会关闭重新打开的编辑器；`PortEditor` 打开时自动聚焦输入框。
+    Android host reload 为异步投递，实际 `VpnService` 重载失败由 host 错误状态呈现，不自动回滚
+    已保存配置。
     系统代理配置仍写入回环地址；设置页系统代理卡片只含端口编辑/随机与状态，局域网共享仅由
     本地入站配置区域顶部的全局卡片控制。
 - Verification commands:
   - `cargo fmt --all -- --check`
-  - `cargo clippy -p xp-client -p xp-client-ui -p xp-client-macos --all-targets -- -D warnings`
-  - `cargo clippy -p xp-test-ports --all-targets -- -D warnings`
+  - `cargo clippy -p xp-client -p xp-client-ui -p xp-client-macos -p xp-test-ports`
+    `--all-targets -- -D warnings`
   - `cargo clippy -p xp-client-android --all-targets -- -D warnings`
-  - `cargo test -p xp-client`（356 passed）
-  - 端到端：`cargo test -p xp-client global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds`
-  - LAN E2E 可用 `XP_E2E_LAN_IP` 指定对端地址；无私有 IPv4 时输出原因并跳过，设置
-    `XP_E2E_REQUIRE_LAN=1` 则缺失 LAN 接口直接失败
-  - Linux Agent VM：同一 LAN E2E 定向通过（LAN peer `10.20.0.100`）
+  - `cargo test -p xp-client`（357 passed）
+  - 端到端：`cargo test -p xp-client`
+    `global_lan_sharing_e2e_controls_system_proxy_and_local_inbounds -- --nocapture`
+  - LAN E2E 默认要求本机存在活跃的非回环私有/CGNAT IPv4 接口，缺失时失败；可用
+    `XP_E2E_LAN_IP` 指定本机接口地址，或仅在本机无 LAN 环境设置 `XP_E2E_ALLOW_NO_LAN=1` 跳过
+  - Linux Agent VM（Rust 1.96 + `pkg-config libfontconfig1-dev`）：LAN E2E（LAN peer
+    `10.20.0.100`）与 `cargo test --locked -p xp-client-ui -p xp-client-android`
+    （10 + 14 passed）通过
   - `cargo test -p xp-client-ui`（10 passed）
-  - `cargo test -p xp-client-android`（13 passed）
+  - `cargo test -p xp-client-android`（14 passed）
   - 稳定性：LAN E2E 与 connected UI 用例各连续重复运行 10 次通过
+  - CI `xp-proxy` job 安装 `pkg-config libfontconfig1-dev`，执行 `xp-client-ui` /
+    `xp-client-android` 测试，并重复上述两个时序用例 10 次
   - `bun run check:style-budget`
   - `bunx --no-install dprint check`
 - Visual evidence:
@@ -82,15 +94,16 @@
     互相避让。
   - `bind_listener` 先以关闭地址复用方式绑定以原子拒绝占用；Unix 下成功后在监听前开启复用，
     使后续重启可复用 `TIME_WAIT` 端口；仅对旧版本遗留的无复用 `TIME_WAIT` 端口在连接探测确认
-    无监听者时回退到带复用绑定。
+    无监听者时回退到带复用绑定。桌面 TUN 模式下的兼容本地代理同样使用 `bind_listener`，并在
+    挂载 packet I/O 前完成绑定。
   - 全局 LAN Sharing 开启时系统代理与全部本地入站绑定 IPv4 通配地址，由接受阶段的对端地址
     过滤保证不向公网提供代理服务；系统代理设置与终端代理命令使用配置的回环地址（默认
     `127.0.0.1`，允许 IPv6 `[::1]`）；桌面 TUN 模式下的兼容本地代理监听同样遵循该开关；Android
-    `VpnService` 的 loopback HTTP 代理固定使用 `127.0.0.1`；未新增 IPv6 监听器。
+    `VpnService` HTTP 代理使用配置的 `mixed_listen` 端口与 `mixed_bind_addr()` 绑定；未新增 IPv6
+    监听器。
 - Remaining Gaps:
   - 真实应用窗口视觉证据待捕获；需要主人授权捕获目标程序与范围。
   - LAN Sharing 的 IPv6 监听地址未实现；当前只监听 IPv4 通配地址。
-  - Android `VpnService` 的 loopback HTTP 代理固定 `127.0.0.1`，不随全局 LAN Sharing 开放。
 
 ## Coverage / rollout summary
 

@@ -409,7 +409,8 @@
   配所属 `virtual_ip` 且通过 Hub RPF；④ 开关单条异地网段路由不重建 `utunN`、不断开其余活跃 TCP
   流，且双栈 `delete_owned_vlan_route`（`-inet6` / `-interface <utunN>` 严格接口匹配）不误删
   他方 VPN 重叠路由；⑤ **System Proxy Mode**（含 `global` 及 `ALL_PROXY`）与 **TUN Mode**
-  `127.0.0.1:7890` 下验证字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、
+  按配置 `mixed_listen`（默认 `127.0.0.1:7890`，开启 LAN Sharing 时为 IPv4 通配）下验证
+  字面量 IP（含活跃与避让挂起网段）最高优先级且豁免 `IP_BOUND_IF`、
   `global` 域名零额外本地 DNS 查询、`rule` 模式已解析 IP 命中时强制覆盖 `Proxy`/`Reject` 并直
   拨 `IpAddr` 字面量（无宿主明文 `lookup_host`）；⑥ `MacosSystemProxyManager` 保留合并原始
   `bypass_domains`、`update_bypass_domains` 在系统代理关闭时为 no-op 不污染快照，并实测
